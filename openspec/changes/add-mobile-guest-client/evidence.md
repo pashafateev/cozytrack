@@ -1,0 +1,98 @@
+# Mobile guest feasibility evidence
+
+## Outcome
+
+**Apply is paused at feasibility gates, not complete.** The guest protocol,
+coordinator, minimal Android guest app, native shared-microphone recorder,
+private storage/HTTP adapters, and focused tests are implemented as a prototype.
+The Android SDK/device toolchain is absent, so Kotlin compilation, native tests,
+and device behavior are not established. A server-contract incompatibility is
+also demonstrated below. No server route, auth policy, or database schema was
+changed to conceal it.
+
+## Proven compatibility blocker: phone-only audio and terminal server recovery
+
+The native prototype retains PCM on the phone and produces/uploads a final WebM
+on stop. It does not yet send the browser recorder's periodic S3 chunk backups.
+
+1. A segment older than the recovery quiet window has no S3 final/chunks.
+2. `src/lib/recovery.ts`'s `recoverTrack` reaches `failed_no_chunks` and marks the
+   logical track failed (including paths used by disconnected stopped-take
+   recovery, finalize recovery, and the admin orphan sweep).
+3. `src/app/api/upload/presign/route.ts` admits subsequent uploads only while
+   track/segment statuses are `recording` or `uploading`. It rejects the retained
+   recording's final PUT authorization with 409 after recovery made it terminal.
+4. A valid retained upload token or guest cookie does not bypass that guard.
+
+`tests/mobile/server-recovery-compatibility.test.ts` exercises the actual recovery
+and presign functions with DB/S3 adapters mocked. It verifies authorization works
+before no-chunk recovery and returns 409 afterwards under both auth modes. This
+is a code-level contract demonstration, **not** a completed Android/service test.
+
+Do not reopen terminal tracks indiscriminately or mislabel PCM as `.webm` to
+work around this gate. Review a follow-on contract: explicit recoverable local
+recording/upload ownership with safe server recovery fencing is the recommended
+direction. Periodic compatible remote chunks may reduce risk but alone cannot
+guarantee recovery after a wholly offline take. Preserve finalized-session
+restrictions and immutable accepted artifacts in any follow-on design.
+
+## Checks actually run
+
+| Check | Result and limit |
+|---|---|
+| Root `npm test` | Passed: 473 tests, 41 files, including 153 mobile protocol/coordinator/compatibility tests. Existing browser component tests use mocks, not a real mobile device. |
+| Root `npm run typecheck` | Passed. Native app is excluded from the Next.js TS project and checked separately. |
+| Root `npm run build` | Passed, with workspace-root inference and existing `jose` Edge API warnings. No media/service end-to-end proof. |
+| Strict core TS with `--lib ES2020 --types node` | Passed without DOM/native imports. |
+| `cd mobile && npm run typecheck` | Passed. |
+| `cd mobile && npm test` | Passed: 6 mocked conversation ownership/cancellation tests. |
+| `cd mobile && CI=1 npx expo install --check` | Passed with compatible pinned Expo dependencies. |
+| `cd mobile && CI=1 npm run export:android` | Passed: Android JavaScript/Hermes bundle. Not a native compilation. |
+| `cd mobile && CI=1 npm run prebuild:android` | Passed: Android configuration generated; local Expo module and LiveKit packages resolve in autolinking. |
+| `cd mobile/android && ./gradlew :cozytrack-recording:testDebugUnitTest :app:assembleDebug --no-daemon` | Attempted with an isolated Gradle cache; blocked before Kotlin compilation: **SDK location not found**. Gradle 9.4.1 ran on the installed JDK 26. Native tests have not run. |
+| `openspec validate add-mobile-guest-client --strict --no-interactive` | Passed. Artifact validity does not mean task/device completion. |
+
+The strict core check command, from the repository root:
+
+```sh
+./node_modules/.bin/tsc --noEmit --strict --skipLibCheck \
+  --target ES2020 --module ESNext --moduleResolution bundler \
+  --lib ES2020 --types node mobile/src/core/*.ts \
+  tests/mobile/protocol.test.ts tests/mobile/session-api.test.ts \
+  tests/mobile/recording-coordinator.test.ts
+```
+
+`npm run test:integration`, `npm run test:browser`, actual cookie/room/server
+roundtrips from Android, and physical-device tests were not run. No iOS build
+or recording was attempted.
+
+## Remaining acceptance matrix
+
+No row below is a passed device result. Populate device model/OS, dependency
+versions, exact steps, output artifacts, and measured failures when tooling and
+the server recovery contract are ready.
+
+| Gate | Current status |
+|---|---|
+| Native debug build and native storage/cookie unit tests | Blocked: Android SDK missing. |
+| Guest invite, cookie renewal/restart, initial presign, LiveKit token | Not run on Android; mocked protocol/native test sources only. |
+| Native WebM/Opus accepted, downloaded, decoded, and multi-segment remuxed | Not run; codec/muxer and backend compatibility remain unproven. |
+| 20–30 minute local recording with simultaneous LiveKit conversation | Not run; compare decoded content/duration, dropouts, clipping, actual processing, and drift against a known reference. |
+| Network loss while capture remains local | Not run; source borrowing alone does not prove Android device continuity. |
+| Interrupted upload/process kill/relaunch and explicit retry | Not run on Android; delayed server upload also has the proven terminal-recovery blocker. |
+| Host stop missed during room disconnect, then resume | Core snapshot/stop races tested; device/server path not run. |
+| Background, lock, audio-focus interruption | Continuous background/lock recording is unsupported in this prototype; native foreground interruption/retention behavior still needs device validation. |
+| Wired/Bluetooth route changes, unsupported sample formats | Not run; route-quality support must not be advertised yet. |
+
+## Review follow-ups addressed in source
+
+- Final PCM sync/close failures now produce an interrupted result, not normal
+  automatic upload eligibility.
+- Cancelled joins are invalidated after async boundaries; a microphone returned
+  after conversation teardown is stopped instead of published. Mocked adapter
+  tests cover these cases.
+- Native error events are bound to a local recording ID so a delayed old event
+  cannot stop a newer capture.
+- Reconciliation GETs no longer block local/host stop; stale snapshots cannot
+  resurrect capture. A cancelled server admission retains its returned identity
+  and token instead of losing a server-created segment.

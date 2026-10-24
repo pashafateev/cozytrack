@@ -75,3 +75,24 @@ The pilot first produces an artifact accepted by the current presign/completion/
 2. Implement and test guest admission, room control, local durable capture, upload, and restart/reconnect recovery against local services.
 3. Run the Android device evidence matrix and record artifact, interruption, connectivity, and audio-ownership results before offering the pilot beyond controlled testing.
 4. Keep the mobile client clearly marked as a pilot until every feasibility requirement passes. Rollback consists of withholding the native client; existing browser and server behavior require no data migration or API rollback.
+
+## Feasibility findings during apply
+
+The prototype uses a separate Expo development build, a user-provided LiveKit
+microphone track, and an Android native PCM listener attached to LiveKit's
+capture dispatcher. It persists PCM privately and retries MediaCodec/WebM
+encoding from disk. This is the proposed shared-capture mechanism, not proof of
+quality, underlying audio-device continuity, or iOS viability. Backgrounding
+interrupts local capture rather than claiming unverified continuity.
+
+Apply is paused: native build/device checks require an Android SDK/device, and
+the final-only local-file approach has exposed a server-contract gate. Existing
+orphan recovery marks quiet tracks with no remote chunks failed, after which
+presign rejects retained final uploads. Neither a valid guest cookie nor an
+upload-scoped token can reopen that terminal track. The prototype keeps local
+files rather than bypassing authorization.
+
+See [evidence.md](./evidence.md) for the regression demonstration and remaining
+acceptance matrix. Resolve recoverable upload ownership/server recovery fencing
+in a reviewed follow-on decision before claiming delayed native recovery works.
+Do not archive this change or mark device-dependent tasks complete.
