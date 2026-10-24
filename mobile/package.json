@@ -1,0 +1,36 @@
+{
+  "name": "@cozytrack/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.ts",
+  "scripts": {
+    "start": "expo start --dev-client",
+    "android": "expo run:android",
+    "prebuild:android": "expo prebuild --platform android --no-install",
+    "export:android": "expo export --platform android",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit --incremental false"
+  },
+  "dependencies": {
+    "@config-plugins/react-native-webrtc": "15.0.2",
+    "@livekit/react-native": "3.1.0",
+    "@livekit/react-native-expo-plugin": "1.1.0",
+    "@livekit/react-native-webrtc": "150.1.0",
+    "expo": "58.0.19",
+    "expo-build-properties": "58.0.11",
+    "expo-dev-client": "58.0.15",
+    "expo-modules-core": "58.0.26",
+    "livekit-client": "2.23.0",
+    "react": "19.3.0",
+    "react-native": "0.88.0"
+  },
+  "devDependencies": {
+    "@types/react": "~19.3.0",
+    "react-dom": "19.3.0",
+    "typescript": "~6.0.3",
+    "vitest": "4.1.5"
+  },
+  "overrides": {
+    "react-dom": "$react-dom"
+  }
+}

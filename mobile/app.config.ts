@@ -1,0 +1,43 @@
+import type { ExpoConfig } from "expo/config";
+
+const config: ExpoConfig = {
+  name: "Cozytrack guest pilot",
+  slug: "cozytrack-guest",
+  version: "0.1.0",
+  orientation: "portrait",
+  platforms: ["android"],
+  android: {
+    package: "app.cozytrack.guest.pilot",
+    permissions: [
+      "android.permission.RECORD_AUDIO",
+      "android.permission.MODIFY_AUDIO_SETTINGS",
+      "android.permission.BLUETOOTH_CONNECT",
+    ],
+    blockedPermissions: [
+      "android.permission.CAMERA",
+      "android.permission.READ_EXTERNAL_STORAGE",
+      "android.permission.WRITE_EXTERNAL_STORAGE",
+    ],
+    // No application data (including guest credentials and local audio) in OS backups.
+    allowBackup: false,
+  },
+  plugins: [
+    ["@livekit/react-native-expo-plugin", {
+      android: { audioType: "communication", enableScreenShareService: false },
+    }],
+    ["@config-plugins/react-native-webrtc", {
+      cameraPermission: false,
+      microphonePermission: "Record your own microphone for the Cozytrack guest pilot.",
+    }],
+    ["expo-build-properties", {
+      android: {
+        minSdkVersion: 29,
+        // HTTP is allowed only in a development build, and the native API adapter
+        // separately restricts it to loopback/emulator addresses.
+        usesCleartextTraffic: process.env.COZYTRACK_MOBILE_DEV_HTTP === "1",
+      },
+    }],
+  ],
+};
+
+export default config;
