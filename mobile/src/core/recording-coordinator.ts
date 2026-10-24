@@ -1,0 +1,405 @@
+import type {
+  ControlMessage,
+  ControlSender,
+  CoordinatorState,
+  LocalRecording,
+  ParticipantRecordingStatus,
+  RecordingCoordinatorDeps,
+  RecordingState,
+  RecordingTake,
+  UploadedTrack,
+} from "./contracts";
+import { isHostSender, isNonEmptyString, isTimestamp, parseControlMessage } from "./control";
+import { assertRecordingOrigin } from "./origin";
+
+function copy(recording: LocalRecording): LocalRecording {
+  return { ...recording, identity: { ...recording.identity } };
+}
+
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error("Recording operation failed");
+}
+
+function checkDuration(durationMs: number): void {
+  if (!Number.isFinite(durationMs) || durationMs < 0) throw new Error("Invalid local recording duration");
+}
+
+function activeTake(state: RecordingState, sessionId: string): RecordingTake | null {
+  const take = state.take;
+  if (!state.active || !take || take.status !== "recording" || take.stoppedAt !== null) return null;
+  if (take.sessionId !== sessionId || !isNonEmptyString(take.id) ||
+    !isTimestamp(take.startedAt) || !isTimestamp(state.sessionStartedAt) ||
+    Date.parse(take.startedAt) !== Date.parse(state.sessionStartedAt)) {
+    throw new Error("Authoritative take identity mismatch");
+  }
+  return take;
+}
+
+function verified(track: UploadedTrack, recording: LocalRecording): boolean {
+  const identity = recording.identity;
+  return track.status === "complete" && track.id === identity.trackId &&
+    track.sessionId === identity.sessionId && track.takeId === identity.takeId &&
+    track.participantId === identity.participantId;
+}
+
+/**
+ * One native capture, serialized local transitions, independently retryable uploads.
+ * Call recoverRetained() at startup, then reconcile() on join/reconnect/resume.
+ * Neither startup recovery nor room reconnection automatically uploads retained files.
+ */
+export class RecordingCoordinator {
+  private readonly deps: RecordingCoordinatorDeps;
+  private localOperations: Promise<void> = Promise.resolve();
+  private readonly uploads = new Map<string, Promise<void>>();
+  private readonly statuses = new Map<string, Promise<void>>();
+  private readonly closedTakes = new Set<string>();
+  private recovered = false;
+  private stopRevision = 0;
+  private phase: CoordinatorState["phase"] = "idle";
+  private active: LocalRecording | null = null;
+
+  constructor(deps: RecordingCoordinatorDeps) {
+    if (deps.guest.role !== "guest" || !isNonEmptyString(deps.guest.sessionId) ||
+      !isNonEmptyString(deps.guest.participantId) || !isNonEmptyString(deps.guest.name)) {
+      throw new Error("A verified guest identity is required");
+    }
+    this.deps = { ...deps, guest: { ...deps.guest } };
+  }
+
+  getState(): CoordinatorState {
+    return { phase: this.phase, active: this.active ? copy(this.active) : null };
+  }
+
+  private emit(): void {
+    try {
+      this.deps.onState?.(this.getState());
+    } catch {
+      // Observers cannot change capture, persistence, or cleanup semantics.
+    }
+  }
+
+  private reportError(error: unknown): void {
+    try {
+      this.deps.onError?.(asError(error));
+    } catch {
+      // Error presentation must not prevent local recovery.
+    }
+  }
+
+  private observe<T>(operation: Promise<T>): Promise<T> {
+    return operation.catch((error: unknown) => {
+      this.reportError(error);
+      throw asError(error);
+    });
+  }
+
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.localOperations.then(operation);
+    this.localOperations = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  private requireRecovery(): void {
+    if (!this.recovered) throw new Error("Call recoverRetained before recording or discarding");
+  }
+
+  private status(recording: LocalRecording, recordingStatus: ParticipantRecordingStatus): Promise<void> {
+    const identity = recording.identity;
+    const key = `${identity.sessionId}/${identity.takeId}`;
+    const previous = this.statuses.get(key) ?? Promise.resolve();
+    const next = previous.then(async () => {
+      // An older sibling's recovery must not mark the current capture complete/failed.
+      if (this.active && this.active.id !== recording.id &&
+        this.active.identity.takeId === identity.takeId) return;
+      try {
+        await this.deps.sessionApi.reportStatus(identity.sessionId, {
+          takeId: identity.takeId,
+          recordingStatus,
+        });
+      } catch (error) {
+        // Expired cookies or lost connectivity must never prevent local finalization.
+        this.reportError(error);
+      }
+    });
+    this.statuses.set(key, next);
+    return next;
+  }
+
+  /** Scan/finalize retained media, without starting capture or uploading anything. */
+  recoverRetained(): Promise<LocalRecording[]> {
+    return this.observe(this.enqueue(async () => {
+      const recordings = await this.deps.store.list();
+      for (const recording of recordings) {
+        if (recording.id === this.active?.id || this.uploads.has(recording.id)) continue;
+        if (recording.state === "recording" || recording.durationMs === undefined) {
+          try {
+            const output = await this.deps.recorder.recover(recording.id);
+            checkDuration(output.durationMs);
+            await this.deps.store.update({
+              ...recording,
+              state: "available",
+              durationMs: output.durationMs,
+              ...(recording.state === "recording" ? {
+                interrupted: true,
+                error: "Recovered interrupted capture; retained audio may be incomplete",
+              } : {}),
+            });
+          } catch (error) {
+            await this.deps.store.update({
+              ...recording, state: "failed", error: asError(error).message,
+              ...(recording.state === "recording" ? { interrupted: true } : {}),
+            });
+            this.reportError(error);
+          }
+        } else if (recording.state === "uploading") {
+          await this.deps.store.update({
+            ...recording,
+            state: "available",
+            error: recording.interrupted
+              ? recording.error || "Recovered interrupted capture; retained audio may be incomplete"
+              : undefined,
+          });
+        }
+      }
+      this.recovered = true;
+      this.emit();
+      return (await this.deps.store.list()).map(copy);
+    }));
+  }
+
+  /** Always asks the server; an existing live capture is not a reconnect segment. */
+  reconcile(): Promise<void> {
+    return this.reconcileHint();
+  }
+
+  private reconcileHint(
+    hint?: Extract<ControlMessage, { type: "recording_start" }>,
+  ): Promise<void> {
+    const revision = this.stopRevision;
+    const local = this.enqueue(async () => {
+      this.requireRecovery();
+      const state = await this.deps.sessionApi.getRecordingState(this.deps.guest.sessionId);
+      const take = activeTake(state, this.deps.guest.sessionId);
+      let stopped: LocalRecording | null = null;
+      if (this.active && this.active.identity.takeId !== take?.id) {
+        this.closedTakes.add(this.active.identity.takeId);
+        stopped = await this.finishCapture();
+      }
+      // Start controls are hints, not authority. Never attach a stale hint to a newer take.
+      const matchesHint = !hint || (Date.parse(hint.sessionStartedAt) === Date.parse(take?.startedAt ?? "") &&
+        (hint.takeId === undefined || hint.takeId === take?.id));
+      if (!this.active && take && matchesHint && revision === this.stopRevision &&
+        !this.closedTakes.has(take.id)) {
+        await this.startCapture(take, revision);
+      }
+      return stopped;
+    });
+    return this.observe(local).then(async (stopped) => {
+      if (stopped && !stopped.interrupted) await this.retryUpload(stopped.id);
+    });
+  }
+
+  /** Sender metadata must be supplied by the authenticated room adapter. */
+  handleControl(raw: unknown, sender: ControlSender): Promise<void> {
+    const message = parseControlMessage(raw);
+    if (!message || !isHostSender(sender)) return Promise.resolve();
+    if (message.type === "recording_start") return this.reconcileHint(message);
+    if (message.type === "recording_stop") return this.stopLocal(true);
+    return Promise.resolve();
+  }
+
+  private async startCapture(take: RecordingTake, revision: number): Promise<void> {
+    this.phase = "starting";
+    this.emit();
+    let recording: LocalRecording | null = null;
+    try {
+      const id = this.deps.generateId();
+      if (!isNonEmptyString(id)) throw new Error("A new recording id is required");
+      const target = await this.deps.sessionApi.beginRecording({
+        sessionId: this.deps.guest.sessionId,
+        takeId: take.id,
+        sessionStartedAt: take.startedAt,
+        trackId: id,
+        participantName: this.deps.guest.name,
+      });
+      // A stop arriving while admission/presign is pending cancels before capture.
+      if (revision !== this.stopRevision) return;
+      if (target.segmentId !== id || !isNonEmptyString(target.trackId) ||
+        !isNonEmptyString(target.recordingToken)) throw new Error("Initial recording identity mismatch");
+      recording = {
+        id,
+        state: "recording",
+        identity: {
+          origin: this.deps.sessionApi.origin,
+          sessionId: this.deps.guest.sessionId,
+          takeId: take.id,
+          sessionStartedAt: take.startedAt,
+          trackId: target.trackId,
+          segmentId: target.segmentId,
+          participantId: this.deps.guest.participantId,
+          participantName: this.deps.guest.name,
+          recordingToken: target.recordingToken,
+        },
+      };
+      // The server may return an existing logical track. The private file id
+      // and new segment id must still belong to this attempt alone.
+      await this.deps.store.create(copy(recording));
+      this.active = recording;
+      this.emit();
+      await this.deps.recorder.start(id);
+      this.phase = "recording";
+      this.emit();
+      void this.status(recording, "recording");
+    } catch (error) {
+      if (recording && this.active?.id === recording.id) {
+        this.active = null;
+        await this.deps.store.update({ ...recording, state: "failed", error: asError(error).message });
+        void this.status(recording, "failed");
+      }
+      throw error;
+    } finally {
+      if (!this.active) {
+        this.phase = "idle";
+        this.emit();
+      }
+    }
+  }
+
+  /**
+   * End this device's capture even offline (e.g. native interruption or leave).
+   * A later reconcile may resume the same still-active take as a NEW segment.
+   * Resolves after upload, but local capture/persistence never waits for upload.
+   */
+  stop(): Promise<void> {
+    return this.stopLocal(false);
+  }
+
+  private stopLocal(hostStopped: boolean): Promise<void> {
+    this.stopRevision += 1;
+    const local = this.enqueue(async () => {
+      if (hostStopped && this.active) this.closedTakes.add(this.active.identity.takeId);
+      return this.finishCapture();
+    });
+    return this.observe(local).then(async (recording) => {
+      if (recording && !recording.interrupted) await this.retryUpload(recording.id);
+    });
+  }
+
+  private async finishCapture(): Promise<LocalRecording | null> {
+    if (!this.active) return null;
+    this.phase = "stopping";
+    this.emit();
+    try {
+      if (this.active.durationMs === undefined) {
+        const output = await this.deps.recorder.stop();
+        checkDuration(output.durationMs);
+        // Keep this result in memory if manifest persistence fails; retrying
+        // stop must not stop an already-finalized native recorder twice.
+        this.active = {
+          ...this.active,
+          durationMs: output.durationMs,
+          state: output.interrupted ? "failed" : "available",
+          ...(output.interrupted ? {
+            interrupted: true,
+            error: output.error || "Native capture was interrupted; retained audio may be incomplete",
+          } : {}),
+        };
+      }
+      const recording = copy(this.active);
+      await this.deps.store.update(copy(recording));
+      this.active = null;
+      this.phase = "idle";
+      this.emit();
+      if (recording.interrupted) {
+        this.reportError(new Error(recording.error));
+        void this.status(recording, "failed");
+      }
+      return recording;
+    } catch (error) {
+      // Unknown stop outcome or unsaved duration: block a second capture and
+      // retain the original manifest/file until a stop/recovery succeeds.
+      this.emit();
+      throw error;
+    }
+  }
+
+  /** Retry only finalized retained media. Never recovers/uploads a live file. */
+  retryUpload(id: string): Promise<void> {
+    const pending = this.uploads.get(id);
+    if (pending) return pending;
+    const attempt = this.observe(this.upload(id));
+    this.uploads.set(id, attempt);
+    void attempt.then(
+      () => { this.uploads.delete(id); },
+      () => { this.uploads.delete(id); },
+    );
+    return attempt;
+  }
+
+  private async upload(id: string): Promise<void> {
+    let recording: LocalRecording | undefined;
+    try {
+      recording = await this.enqueue(async () => {
+        this.requireRecovery();
+        if (this.active?.id === id) throw new Error("Cannot upload an active recording");
+        const retained = (await this.deps.store.list()).find((entry) => entry.id === id);
+        if (!retained) throw new Error("Local recording not found");
+        assertRecordingOrigin(retained.identity.origin, this.deps.sessionApi.origin);
+        if (retained.state === "recording" || retained.durationMs === undefined) {
+          throw new Error("Recover retained recording before uploading");
+        }
+        if (retained.interrupted && !retained.finalUploaded) {
+          // This explicit action authorizes recovery/transfer of truncated
+          // media. Automatic stop/catch-up paths never take it.
+          const output = await this.deps.recorder.recover(retained.id);
+          checkDuration(output.durationMs);
+          retained.durationMs = output.durationMs;
+        }
+        checkDuration(retained.durationMs);
+        const uploading = { ...copy(retained), state: "uploading" as const, error: undefined };
+        await this.deps.store.update(copy(uploading));
+        this.emit();
+        return uploading;
+      });
+      await this.status(recording, "finalizing");
+      if (!recording.finalUploaded) {
+        const target = await this.deps.sessionApi.presignFinal(recording.identity);
+        if (target.trackId !== recording.identity.trackId ||
+          target.segmentId !== recording.identity.segmentId) throw new Error("Final upload identity mismatch");
+        await this.deps.uploadFile(recording.id, target.url);
+        recording = { ...recording, finalUploaded: true };
+        await this.deps.store.update(copy(recording));
+      }
+      const track = await this.deps.sessionApi.completeRecording(recording.identity, recording.durationMs!);
+      if (!verified(track, recording)) throw new Error("Remote recording completion is not verified");
+      // Cleanup is per local attempt, never by logical track or take.
+      await this.deps.store.remove(recording.id);
+      await this.status(recording, "complete");
+      this.emit();
+    } catch (error) {
+      if (recording) {
+        try {
+          await this.deps.store.update({
+            ...recording, state: "failed", error: asError(error).message,
+          });
+        } catch (persistenceError) {
+          this.reportError(persistenceError);
+        }
+        void this.status(recording, "failed");
+      }
+      this.emit();
+      throw error;
+    }
+  }
+
+  /** Explicit user action; never discard a live capture or an in-flight upload. */
+  discard(id: string): Promise<void> {
+    return this.observe(this.enqueue(async () => {
+      this.requireRecovery();
+      if (this.active?.id === id) throw new Error("Cannot discard an active recording");
+      if (this.uploads.has(id)) throw new Error("Cannot discard an uploading recording");
+      await this.deps.store.remove(id);
+      this.emit();
+    }));
+  }
+}
