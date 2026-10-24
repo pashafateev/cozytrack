@@ -130,6 +130,71 @@ describe("guest authoritative capture", () => {
 });
 
 describe("serialized asynchronous start and stop", () => {
+  it.each(["local", "host"])(
+    "closes an existing capture on %s stop without waiting for a hanging reconciliation GET", async (kind) => {
+      const h = await ready();
+      await h.coordinator.reconcile();
+      const pending = deferred<RecordingState>();
+      h.sessionApi.getRecordingState.mockReturnValueOnce(pending.promise);
+      const reconnect = h.coordinator.reconcile();
+      await vi.waitFor(() => expect(h.sessionApi.getRecordingState).toHaveBeenCalledTimes(2));
+      // This must finish while the GET is still unresolved, not after its timeout.
+      if (kind === "host") await h.coordinator.handleControl({ type: "recording_stop" }, host);
+      else await h.coordinator.stop();
+      expect(h.recorder.stop).toHaveBeenCalledTimes(1);
+      expect(h.coordinator.getState()).toEqual({ phase: "idle", active: null });
+      expect(h.sessionApi.completeRecording).toHaveBeenCalledTimes(1);
+      pending.resolve(liveState);
+      await reconnect;
+      expect(h.recorder.start).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("ignores an older stopped response after a newer active snapshot starts capture", async () => {
+    const h = await ready();
+    const pending = deferred<RecordingState>();
+    h.sessionApi.getRecordingState.mockReturnValueOnce(pending.promise);
+    const older = h.coordinator.reconcile();
+    await h.coordinator.reconcile();
+    expect(h.coordinator.getState().active?.id).toBe(uuid(100));
+    pending.resolve(stoppedState);
+    await older;
+    expect(h.recorder.stop).not.toHaveBeenCalled();
+    expect(h.coordinator.getState().active?.id).toBe(uuid(100));
+  });
+
+  it("ignores an older active response after a newer stopped snapshot", async () => {
+    const h = await ready();
+    const pending = deferred<RecordingState>();
+    h.sessionApi.getRecordingState.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(stoppedState);
+    const older = h.coordinator.reconcile();
+    await h.coordinator.reconcile();
+    pending.resolve(liveState);
+    await older;
+    expect(h.recorder.start).not.toHaveBeenCalled();
+    expect(h.sessionApi.beginRecording).not.toHaveBeenCalled();
+  });
+
+  it("does not apply a pre-stop response to a capture begun by a post-stop read", async () => {
+    const h = await ready();
+    await h.coordinator.reconcile();
+    const pending = deferred<RecordingState>();
+    h.sessionApi.getRecordingState.mockReturnValueOnce(pending.promise);
+    const older = h.coordinator.reconcile();
+    await h.coordinator.stop();
+    const newerState: RecordingState = {
+      active: true, sessionStartedAt: "2026-08-01T13:00:00.000Z",
+      take: { ...liveState.take!, id: "take-2", startedAt: "2026-08-01T13:00:00.000Z" },
+    };
+    h.sessionApi.getRecordingState.mockResolvedValueOnce(newerState);
+    await h.coordinator.reconcile();
+    expect(h.coordinator.getState().active?.identity.takeId).toBe("take-2");
+    pending.resolve(stoppedState);
+    await older;
+    expect(h.recorder.stop).toHaveBeenCalledTimes(1);
+    expect(h.coordinator.getState().active?.identity.takeId).toBe("take-2");
+  });
+
   it("invalidates a pending join GET when stop arrives", async () => {
     const h = await ready();
     const pending = deferred<RecordingState>();
@@ -143,7 +208,7 @@ describe("serialized asynchronous start and stop", () => {
     expect(h.recorder.start).not.toHaveBeenCalled();
   });
 
-  it("cancels before capture when stop arrives during initial presign", async () => {
+  it("retains the admitted segment identity when stop cancels a pending initial presign", async () => {
     const h = await ready();
     const pending = deferred<Awaited<ReturnType<typeof h.sessionApi.beginRecording>>>();
     h.sessionApi.beginRecording.mockReturnValueOnce(pending.promise);
@@ -156,8 +221,129 @@ describe("serialized asynchronous start and stop", () => {
     });
     await Promise.all([start, stop]);
     expect(h.recorder.start).not.toHaveBeenCalled();
-    expect(h.store.create).not.toHaveBeenCalled();
+    expect(h.store.create).toHaveBeenCalledTimes(1);
+    expect(h.recordings.get(uuid(100))).toMatchObject({
+      state: "failed", interrupted: true, error: expect.stringContaining("cancelled before start"),
+      identity: {
+        trackId: "logical-track", segmentId: uuid(100), recordingToken: "token",
+        takeId: liveState.take!.id, sessionId: guest.sessionId,
+      },
+    });
+    expect(h.store.remove).not.toHaveBeenCalled();
+    expect(h.uploadFile).not.toHaveBeenCalled();
+    expect(h.sessionApi.completeRecording).not.toHaveBeenCalled();
+    expect(h.sessionApi.reportStatus).toHaveBeenCalledWith(guest.sessionId, {
+      takeId: liveState.take!.id, recordingStatus: "failed",
+    });
     expect(h.coordinator.getState()).toEqual({ phase: "idle", active: null });
+  });
+
+  it("keeps cancelled admission identity discoverable after restart even when no native audio exists", async () => {
+    const h = await ready();
+    const pending = deferred<Awaited<ReturnType<typeof h.sessionApi.beginRecording>>>();
+    h.sessionApi.beginRecording.mockReturnValueOnce(pending.promise);
+    const start = h.coordinator.reconcile();
+    await vi.waitFor(() => expect(h.sessionApi.beginRecording).toHaveBeenCalledTimes(1));
+    const stop = h.coordinator.stop();
+    pending.resolve({
+      url: "https://storage.example/chunk0", key: "chunk0",
+      trackId: "logical-track", segmentId: uuid(100), recordingToken: "retained-token",
+    });
+    await Promise.all([start, stop]);
+    const marker = h.recordings.get(uuid(100))!;
+    const restarted = harness([marker]);
+    restarted.recorder.recover.mockRejectedValueOnce(new Error("no PCM captured"));
+    expect(await restarted.coordinator.recoverRetained()).toMatchObject([{
+      id: marker.id, identity: marker.identity, state: "failed", interrupted: true,
+      error: "no PCM captured",
+    }]);
+    expect(restarted.sessionApi.presignFinal).not.toHaveBeenCalled();
+    expect(restarted.sessionApi.completeRecording).not.toHaveBeenCalled();
+    expect(restarted.store.remove).not.toHaveBeenCalled();
+  });
+
+  it("retains the admitted identity if writing the cancellation marker fails", async () => {
+    const h = await ready();
+    const pending = deferred<Awaited<ReturnType<typeof h.sessionApi.beginRecording>>>();
+    h.sessionApi.beginRecording.mockReturnValueOnce(pending.promise);
+    const start = h.coordinator.reconcile();
+    const failed = expect(start).rejects.toThrow("manifest update failed");
+    await vi.waitFor(() => expect(h.sessionApi.beginRecording).toHaveBeenCalledTimes(1));
+    const stop = h.coordinator.stop();
+    h.store.update.mockRejectedValueOnce(new Error("manifest update failed"));
+    pending.resolve({
+      url: "https://storage.example/chunk0", key: "chunk0",
+      trackId: "logical-track", segmentId: uuid(100), recordingToken: "retained-token",
+    });
+    await Promise.all([failed, stop]);
+    expect(h.recordings.get(uuid(100))?.identity).toMatchObject({
+      trackId: "logical-track", segmentId: uuid(100), recordingToken: "retained-token",
+    });
+    expect(h.recorder.start).not.toHaveBeenCalled();
+    expect(h.store.remove).not.toHaveBeenCalled();
+    expect(h.onError).toHaveBeenCalledWith(expect.objectContaining({ message: "manifest update failed" }));
+  });
+
+  it("retains admission identity when stop arrives during manifest persistence", async () => {
+    const h = await ready();
+    const pending = deferred<void>();
+    const create = h.store.create.getMockImplementation()!;
+    h.store.create.mockImplementationOnce(async (recording) => {
+      await pending.promise;
+      await create(recording);
+    });
+    const start = h.coordinator.reconcile();
+    await vi.waitFor(() => expect(h.store.create).toHaveBeenCalledTimes(1));
+    const stop = h.coordinator.stop();
+    pending.resolve();
+    await Promise.all([start, stop]);
+    expect(h.recorder.start).not.toHaveBeenCalled();
+    expect(h.recordings.get(uuid(100))).toMatchObject({
+      state: "failed", interrupted: true,
+      identity: { recordingToken: `token-${uuid(100)}`, segmentId: uuid(100) },
+    });
+  });
+
+  it("lets a newer stopped snapshot cancel pending admission without silently dropping the server identity", async () => {
+    const h = await ready();
+    const pending = deferred<Awaited<ReturnType<typeof h.sessionApi.beginRecording>>>();
+    h.sessionApi.beginRecording.mockReturnValueOnce(pending.promise);
+    const start = h.coordinator.reconcile();
+    await vi.waitFor(() => expect(h.sessionApi.beginRecording).toHaveBeenCalledTimes(1));
+    h.sessionApi.getRecordingState.mockResolvedValueOnce(stoppedState);
+    const stopSnapshot = h.coordinator.reconcile();
+    await vi.waitFor(() => expect(h.sessionApi.getRecordingState).toHaveBeenCalledTimes(2));
+    pending.resolve({
+      url: "https://storage.example/chunk0", key: "chunk0",
+      trackId: "logical-track", segmentId: uuid(100), recordingToken: "admitted-token",
+    });
+    await Promise.all([start, stopSnapshot]);
+    expect(h.recorder.start).not.toHaveBeenCalled();
+    expect(h.recordings.get(uuid(100))).toMatchObject({
+      state: "failed", interrupted: true, error: expect.stringContaining("cancelled before start"),
+      identity: { trackId: "logical-track", segmentId: uuid(100), recordingToken: "admitted-token" },
+    });
+    expect(h.uploadFile).not.toHaveBeenCalled();
+    expect(h.sessionApi.completeRecording).not.toHaveBeenCalled();
+  });
+
+  it("keeps one admitted segment when a duplicate active hint resolves during initial presign", async () => {
+    const h = await ready();
+    const pending = deferred<Awaited<ReturnType<typeof h.sessionApi.beginRecording>>>();
+    h.sessionApi.beginRecording.mockReturnValueOnce(pending.promise);
+    const start = h.coordinator.reconcile();
+    await vi.waitFor(() => expect(h.sessionApi.beginRecording).toHaveBeenCalledTimes(1));
+    const duplicate = h.coordinator.handleControl(startControl, host);
+    await vi.waitFor(() => expect(h.sessionApi.getRecordingState).toHaveBeenCalledTimes(2));
+    pending.resolve({
+      url: "https://storage.example/chunk0", key: "chunk0",
+      trackId: "logical-track", segmentId: uuid(100), recordingToken: "token",
+    });
+    await Promise.all([start, duplicate]);
+    expect(h.recorder.start).toHaveBeenCalledExactlyOnceWith(uuid(100));
+    expect(h.sessionApi.beginRecording).toHaveBeenCalledTimes(1);
+    expect(h.recordings.size).toBe(1);
+    expect(h.coordinator.getState().phase).toBe("recording");
   });
 
   it("waits for pending native start, then stops once and persists before networking", async () => {

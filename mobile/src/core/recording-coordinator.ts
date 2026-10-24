@@ -55,6 +55,8 @@ export class RecordingCoordinator {
   private readonly closedTakes = new Set<string>();
   private recovered = false;
   private stopRevision = 0;
+  private nextSnapshot = 0;
+  private latestSnapshot: { sequence: number; take: RecordingTake | null } | null = null;
   private phase: CoordinatorState["phase"] = "idle";
   private active: LocalRecording | null = null;
 
@@ -176,27 +178,44 @@ export class RecordingCoordinator {
     hint?: Extract<ControlMessage, { type: "recording_start" }>,
   ): Promise<void> {
     const revision = this.stopRevision;
-    const local = this.enqueue(async () => {
+    const sequence = ++this.nextSnapshot;
+    const local = (async () => {
       this.requireRecovery();
+      // Reads must not own the local transition queue: a lost HTTP response
+      // must never prevent a host stop or native interruption from closing audio.
       const state = await this.deps.sessionApi.getRecordingState(this.deps.guest.sessionId);
+      if (revision !== this.stopRevision ||
+        sequence < (this.latestSnapshot?.sequence ?? 0)) return null;
       const take = activeTake(state, this.deps.guest.sessionId);
-      let stopped: LocalRecording | null = null;
-      if (this.active && this.active.identity.takeId !== take?.id) {
-        this.closedTakes.add(this.active.identity.takeId);
-        stopped = await this.finishCapture();
-      }
-      // Start controls are hints, not authority. Never attach a stale hint to a newer take.
-      const matchesHint = !hint || (Date.parse(hint.sessionStartedAt) === Date.parse(take?.startedAt ?? "") &&
-        (hint.takeId === undefined || hint.takeId === take?.id));
-      if (!this.active && take && matchesHint && revision === this.stopRevision &&
-        !this.closedTakes.has(take.id)) {
-        await this.startCapture(take, revision);
-      }
-      return stopped;
-    });
+      this.latestSnapshot = { sequence, take };
+      return this.enqueue(async () => {
+        // Guard the entire snapshot, including its stop decision. An older
+        // inactive response must not stop a capture begun by a newer read.
+        if (revision !== this.stopRevision ||
+          sequence !== this.latestSnapshot?.sequence) return null;
+        let stopped: LocalRecording | null = null;
+        if (this.active && this.active.identity.takeId !== take?.id) {
+          this.closedTakes.add(this.active.identity.takeId);
+          stopped = await this.finishCapture();
+        }
+        // Start controls are hints, not authority. Never attach a stale hint to a newer take.
+        const matchesHint = !hint || (Date.parse(hint.sessionStartedAt) === Date.parse(take?.startedAt ?? "") &&
+          (hint.takeId === undefined || hint.takeId === take?.id));
+        if (!this.active && take && matchesHint && this.canCapture(take, revision)) {
+          await this.startCapture(take, revision);
+        }
+        return stopped;
+      });
+    })();
     return this.observe(local).then(async (stopped) => {
       if (stopped && !stopped.interrupted) await this.retryUpload(stopped.id);
     });
+  }
+
+  private canCapture(take: RecordingTake, revision: number): boolean {
+    const latest = this.latestSnapshot?.take;
+    return revision === this.stopRevision && !this.closedTakes.has(take.id) &&
+      latest?.id === take.id && Date.parse(latest.startedAt) === Date.parse(take.startedAt);
   }
 
   /** Sender metadata must be supplied by the authenticated room adapter. */
@@ -222,8 +241,6 @@ export class RecordingCoordinator {
         trackId: id,
         participantName: this.deps.guest.name,
       });
-      // A stop arriving while admission/presign is pending cancels before capture.
-      if (revision !== this.stopRevision) return;
       if (target.segmentId !== id || !isNonEmptyString(target.trackId) ||
         !isNonEmptyString(target.recordingToken)) throw new Error("Initial recording identity mismatch");
       recording = {
@@ -242,8 +259,21 @@ export class RecordingCoordinator {
         },
       };
       // The server may return an existing logical track. The private file id
-      // and new segment id must still belong to this attempt alone.
+      // and new segment id must still belong to this attempt alone. Admission
+      // has already created a server segment, so persist its identity/token
+      // even when a stop or newer snapshot cancelled capture during the request.
       await this.deps.store.create(copy(recording));
+      if (!this.canCapture(take, revision)) {
+        recording = {
+          ...recording,
+          state: "failed",
+          interrupted: true,
+          error: "Capture cancelled before start; server segment identity retained, no audio captured",
+        };
+        await this.deps.store.update(copy(recording));
+        void this.status(recording, "failed");
+        return;
+      }
       this.active = recording;
       this.emit();
       await this.deps.recorder.start(id);
