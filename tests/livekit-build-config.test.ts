@@ -67,6 +67,7 @@ describe("validateLiveKitBuildConfig", () => {
       expect(error.message).toContain(
         `${name} must not contain leading or trailing whitespace`,
       );
+      expect(error.message).not.toContain(value.trim());
       expect(error.message).not.toContain(productionConfig.LIVEKIT_API_KEY);
       expect(error.message).not.toContain(productionConfig.LIVEKIT_API_SECRET);
     },
