@@ -53,6 +53,25 @@ describe("validateLiveKitBuildConfig", () => {
     },
   );
 
+  it.each([
+    ["LIVEKIT_URL", ` ${productionConfig.LIVEKIT_URL}`],
+    ["LIVEKIT_API_KEY", `${productionConfig.LIVEKIT_API_KEY}\n`],
+    ["LIVEKIT_API_SECRET", `${productionConfig.LIVEKIT_API_SECRET} `],
+  ] as const)(
+    "rejects surrounding whitespace in %s without printing values",
+    (name, value) => {
+      const error = captureError(() =>
+        validateLiveKitBuildConfig({ ...productionConfig, [name]: value }),
+      );
+
+      expect(error.message).toContain(
+        `${name} must not contain leading or trailing whitespace`,
+      );
+      expect(error.message).not.toContain(productionConfig.LIVEKIT_API_KEY);
+      expect(error.message).not.toContain(productionConfig.LIVEKIT_API_SECRET);
+    },
+  );
+
   it.each([undefined, "development", "preview", "test"] as const)(
     "skips validation when VERCEL_ENV is %s",
     (vercelEnv) => {

@@ -11,12 +11,25 @@ const requiredVariables = [
 export function validateLiveKitBuildConfig(env) {
   if (env.VERCEL_ENV !== "production") return;
 
-  const errors = requiredVariables
-    .filter((name) => !env[name]?.trim())
-    .map((name) => `${name} is required`);
+  const errors = [];
+  for (const name of requiredVariables) {
+    const value = env[name];
+    if (!value?.trim()) {
+      errors.push(`${name} is required`);
+      continue;
+    }
 
-  const livekitUrl = env.LIVEKIT_URL?.trim();
-  if (livekitUrl && !isValidHttpsUrl(livekitUrl)) {
+    if (value !== value.trim()) {
+      errors.push(`${name} must not contain leading or trailing whitespace`);
+    }
+  }
+
+  const livekitUrl = env.LIVEKIT_URL;
+  if (
+    livekitUrl?.trim() &&
+    livekitUrl === livekitUrl.trim() &&
+    !isValidHttpsUrl(livekitUrl)
+  ) {
     errors.push("LIVEKIT_URL must be a valid HTTPS URL");
   }
 
