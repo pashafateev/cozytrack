@@ -65,8 +65,9 @@ export class HttpSessionApi implements SessionApi {
       method,
       credentials: recordingToken ? "omit" : "include",
       redirect: "error",
+      // Only headers the native Android adapter (GuestHttp.kt) allows; it rejects
+      // anything else before the request leaves the device.
       headers: {
-        "Accept": "application/json",
         ...(body ? { "Content-Type": "application/json" } : {}),
         ...(recordingToken ? { "X-Cozytrack-Recording-Token": recordingToken } : {}),
       },

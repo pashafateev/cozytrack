@@ -46,7 +46,7 @@ describe("native-cookie guest SessionApi", () => {
       `${origin}/api/auth/accept-invite`,
       {
         method: "POST", credentials: "include", redirect: "error",
-        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token: "invite-secret", name: "Guest" }),
       },
     ]);
@@ -202,7 +202,7 @@ describe("recording-scoped final upload requests", () => {
     expect(fetch).toHaveBeenCalledExactlyOnceWith(`${origin}/api/upload/presign`, {
       method: "POST", credentials: "omit", redirect: "error",
       headers: {
-        Accept: "application/json", "Content-Type": "application/json",
+        "Content-Type": "application/json",
         "X-Cozytrack-Recording-Token": identity.recordingToken,
       },
       body: JSON.stringify({
@@ -248,4 +248,30 @@ describe("recording-scoped final upload requests", () => {
       await expect(api.completeRecording(identity, 100)).rejects.toThrow(/identity mismatch/);
     },
   );
+});
+
+// Mirrors the allow-list in
+// mobile/modules/cozytrack-recording/android/src/main/java/expo/modules/cozytrack/GuestHttp.kt
+// (GuestHttp.request). The native adapter rejects any other header before the
+// request leaves the device, so every API call would fail on a real phone.
+const NATIVE_ALLOWED_REQUEST_HEADERS = ["content-type", "x-cozytrack-recording-token"];
+
+describe("native Android HTTP adapter header contract", () => {
+  it("sends only request headers the native adapter allows", async () => {
+    const { api, fetch } = setup();
+    await api.getGuest(guest.sessionId);
+
+    fetch.mockResolvedValueOnce(response({ ok: true, sessionId: guest.sessionId }));
+    await api.acceptInvite(`${origin}/join/invite-secret`, "Guest");
+
+    fetch.mockResolvedValueOnce(response(target));
+    await api.presignFinal(identity);
+
+    const sent = fetch.mock.calls.flatMap(([, request]) =>
+      Object.keys(request.headers).map((name) => name.toLowerCase()));
+    // Covers GET without a body, cookie POST with a body, and recording-token POST.
+    expect(sent).toContain("content-type");
+    expect(sent).toContain("x-cozytrack-recording-token");
+    expect(sent.filter((name) => !NATIVE_ALLOWED_REQUEST_HEADERS.includes(name))).toEqual([]);
+  });
 });
