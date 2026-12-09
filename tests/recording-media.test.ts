@@ -72,6 +72,57 @@ describe("measureStoredWebm", () => {
     expect(reads.at(-1)).toEqual([0, file.length - 1]);
   });
 
+  it("scans a large file with an unparseable tail in bounded reads, never whole", async () => {
+    const file = fixtureBytes("webkit");
+    const { readRange, reads } = rangeReaderOver(file);
+
+    const timeline = await measureStoredWebm("key", {
+      readRange,
+      headBytes: 600,
+      tailBytes: 1500,
+      scanChunkBytes: 2000,
+    });
+
+    expect(timeline?.mediaEndMs).toBe(2503.5);
+    expect(timeline?.packetCount).toBe(1004);
+    for (const [start, end] of reads) {
+      expect(end - start + 1).toBeLessThanOrEqual(2000);
+    }
+  });
+
+  it("gives up without scanning when an unparseable-tail file exceeds the scan limit", async () => {
+    const file = fixtureBytes("webkit");
+    const { readRange, reads } = rangeReaderOver(file);
+
+    const timeline = await measureStoredWebm("key", {
+      readRange,
+      headBytes: 600,
+      tailBytes: 1500,
+      scanChunkBytes: 2000,
+      maxScanBytes: 8000,
+    });
+
+    expect(timeline).toBeNull();
+    // Only the head and the tail were ever requested.
+    expect(reads).toEqual([
+      [0, 599],
+      [file.length - 1500, file.length - 1],
+    ]);
+  });
+
+  it("pins every later read to the object version the first read saw", async () => {
+    const file = fixtureBytes("chromium");
+    const seen: Array<string | undefined> = [];
+    const readRange: ObjectRangeReader = async (_key, start, end, ifMatch) => {
+      seen.push(ifMatch);
+      return { bytes: file.slice(start, end + 1), totalSize: file.length, etag: '"v1"' };
+    };
+
+    await measureStoredWebm("key", { readRange, headBytes: 600, tailBytes: 1500 });
+
+    expect(seen).toEqual([undefined, '"v1"']);
+  });
+
   it("returns null for a file with no audio packets", async () => {
     const { readRange } = rangeReaderOver(new Uint8Array([5, 6, 7]));
 

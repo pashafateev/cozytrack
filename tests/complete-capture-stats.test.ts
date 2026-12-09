@@ -109,6 +109,25 @@ describe("POST /api/upload/complete capture stats", () => {
     expect(mocks.measureSegmentRecording).toHaveBeenCalledWith("s1", "t1", "t1", SAFARI_UA);
   });
 
+  it("measures the stored file before the segment is published as complete", async () => {
+    // Once a segment is complete, materialization may replace the file at its
+    // key with the merged track. The measurement must come first.
+    let statusWhenMeasured: unknown;
+    mocks.measureSegmentRecording.mockImplementation(async () => {
+      statusWhenMeasured = mocks.segment?.status;
+      return { encodedMediaDurationMs: 2459, encoderFamily: "chrome" };
+    });
+
+    await complete({ durationMs: 2500 });
+
+    expect(statusWhenMeasured).toBe("recording");
+    expect(mocks.segment).toMatchObject({
+      status: "complete",
+      encodedMediaDurationMs: 2459,
+      encoderFamily: "chrome",
+    });
+  });
+
   it("never takes the media duration from the client", async () => {
     await complete({
       durationMs: 1000,
