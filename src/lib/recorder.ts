@@ -13,6 +13,21 @@ const FALLBACK_MIME_TYPE = "audio/webm";
  */
 export const RECORDER_STOP_EVENT_TIMEOUT_MS = 30_000;
 
+/** Why a recorder stopped without being asked to. */
+export type RecorderEndReason = "ended" | "error";
+
+/**
+ * stop() rejects with this when the recorder produced no audio at all, e.g.
+ * its input ended before the first data arrived. There is nothing to publish
+ * and nothing to recover.
+ */
+export class NoRecordingDataError extends Error {
+  constructor() {
+    super("No recording data was captured");
+    this.name = "NoRecordingDataError";
+  }
+}
+
 type StopWaiter = {
   resolve: (blob: Blob) => void;
   reject: (error: Error) => void;
@@ -31,7 +46,7 @@ export class CozyRecorder {
   private recorder: MediaRecorder | null = null;
   private stream: MediaStream;
   private chunkCallbacks: ChunkCallback[] = [];
-  private endedCallbacks: Array<() => void> = [];
+  private endedCallbacks: Array<(reason: RecorderEndReason) => void> = [];
   private stopRequested = false;
   private chunkIndex = 0;
   private allChunks: Blob[] = [];
@@ -57,7 +72,7 @@ export class CozyRecorder {
    * its input track ended, or it hit an error. Capture is over from then on,
    * however much later stop() is called.
    */
-  onEnded(callback: () => void): void {
+  onEnded(callback: (reason: RecorderEndReason) => void): void {
     this.endedCallbacks.push(callback);
   }
 
@@ -102,14 +117,14 @@ export class CozyRecorder {
     recorder.addEventListener("stop", () => {
       this.stopEventFired = true;
       if (!this.stopRequested) {
-        for (const cb of this.endedCallbacks) cb();
+        const reason: RecorderEndReason = this.recorderError ? "error" : "ended";
+        for (const cb of this.endedCallbacks) cb(reason);
       }
       const waiters = this.stopWaiters;
       this.stopWaiters = [];
       for (const waiter of waiters) {
         clearTimeout(waiter.timer);
-        if (this.recorderError) waiter.reject(this.recorderError);
-        else waiter.resolve(this.getBlob());
+        this.settleStopped(waiter.resolve, waiter.reject);
       }
     });
 
@@ -128,8 +143,7 @@ export class CozyRecorder {
       // The recorder already ended (input track ended, recorder error, or an
       // earlier stop()): everything it will ever emit has been collected.
       if (this.stopEventFired) {
-        if (this.recorderError) reject(this.recorderError);
-        else resolve(this.getBlob());
+        this.settleStopped(resolve, reject);
         return;
       }
 
@@ -157,6 +171,16 @@ export class CozyRecorder {
         }
       }
     });
+  }
+
+  /** The outcome of a recorder whose `stop` event has fired. */
+  private settleStopped(
+    resolve: (blob: Blob) => void,
+    reject: (error: Error) => void,
+  ): void {
+    if (this.recorderError) reject(this.recorderError);
+    else if (this.allChunks.length === 0) reject(new NoRecordingDataError());
+    else resolve(this.getBlob());
   }
 
   getBlob(): Blob {

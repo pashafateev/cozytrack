@@ -53,8 +53,11 @@ export interface RecorderLike {
   onChunk(callback: (chunk: Blob, index: number) => void): void;
   start(timeSliceMs?: number): Promise<void>;
   stop(): Promise<Blob>;
-  /** Optional: reports the recorder ending on its own, before stop(). */
-  onEnded?(callback: () => void): void;
+  /**
+   * Optional: reports the recorder ending on its own, before stop(), and
+   * whether it simply ended (its input went away) or failed.
+   */
+  onEnded?(callback: (reason: "ended" | "error") => void): void;
 }
 
 export interface RecordingUploadApi {
@@ -162,8 +165,12 @@ export interface RecordingLifecycleCallbacks {
    * A slot's recorder stopped on its own while the take was active (its input
    * track ended, or the recorder failed). That channel is no longer capturing;
    * siblings are unaffected. Fired once per slot.
+   *
+   * "ended": what was captured is saved normally when the take is stopped.
+   * "error": the recording is cut short and will not be published; its audio
+   * is in the local backup for recovery.
    */
-  onRecorderEnded?(spec: RecordingSlotSpec): void;
+  onRecorderEnded?(spec: RecordingSlotSpec, reason: "ended" | "error"): void;
   /** Structured timing diagnostics (issue #7's ?timing=1 instrumentation). */
   onTiming?(event: Record<string, unknown>): void;
 }
@@ -240,6 +247,11 @@ class SlotStartError extends Error {
   ) {
     super(`Recording slot failed to start at ${stage}`, { cause });
   }
+}
+
+/** True for a recorder stop that failed because no audio was captured. */
+function isNoRecordingData(error: unknown): boolean {
+  return error instanceof Error && error.name === "NoRecordingDataError";
 }
 
 function backupErrorMessage(error: unknown): string {
@@ -376,9 +388,15 @@ export class RecordingLifecycleController {
               `Failed to stop recorder for slot ${slot.key}:`,
               stopResult.reason,
             );
-            return this.handleSlotFailure(slot, stopResult.reason).then(
-              () => false,
-            );
+            return this.handleSlotFailure(slot, stopResult.reason)
+              .then(() =>
+                // A recorder that captured nothing left nothing to recover.
+                // Conclude its server track so it cannot sit in `recording`.
+                isNoRecordingData(stopResult.reason)
+                  ? this.concludeAbandonedSlot(slot)
+                  : undefined,
+              )
+              .then(() => false);
           }
           return this.finalizeSlot(
             slot,
@@ -476,10 +494,10 @@ export class RecordingLifecycleController {
       closed: false,
     };
     recorder.onChunk((chunk, index) => this.handleChunk(slot, chunk, index));
-    recorder.onEnded?.(() => {
+    recorder.onEnded?.((reason) => {
       if (slot.endedAtMs !== null) return;
       slot.endedAtMs = this.now();
-      this.deps.callbacks?.onRecorderEnded?.(spec);
+      this.deps.callbacks?.onRecorderEnded?.(spec, reason);
     });
 
     slot.startedAtMs = this.now();
@@ -555,6 +573,9 @@ export class RecordingLifecycleController {
           // chunk objects. Keep + surface the backup so the recovery panel
           // can re-drive the track in-session.
           await this.handleSlotFailure(slot, stopErr);
+          // Unless it captured nothing at all: then there is nothing to
+          // recover, and the track is concluded like any other empty slot.
+          if (isNoRecordingData(stopErr)) await this.concludeAbandonedSlot(slot);
         }
         if (blob) {
           await this.finalizeSlot(
