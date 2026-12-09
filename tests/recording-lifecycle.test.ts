@@ -53,8 +53,19 @@ class FakeRecorder implements RecorderLike {
   stopGate: Promise<void> | null = null;
   stopBlob = new Blob(["final-recording"], { type: "audio/webm" });
 
+  endedHandler: (() => void) | null = null;
+
   onChunk(callback: (chunk: Blob, index: number) => void): void {
     this.handler = callback;
+  }
+
+  onEnded(callback: () => void): void {
+    this.endedHandler = callback;
+  }
+
+  /** The recorder stops by itself, e.g. because its input track ended. */
+  emitEnded(): void {
+    this.endedHandler?.();
   }
 
   async start(timeSliceMs?: number): Promise<void> {
@@ -1028,6 +1039,23 @@ describe("RecordingLifecycleController stop", () => {
 });
 
 describe("RecordingLifecycleController slot durations", () => {
+  it("reports the time a recorder actually ran when it ended before the user stopped", async () => {
+    const h = makeHarness();
+    await h.controller.start([primarySpec()], START_OPTS);
+    // The microphone is unplugged 10 s in; the user clicks Stop at 60 s.
+    h.advance(10_000);
+    h.recorders[0].emitEnded();
+    h.advance(50_000);
+
+    await h.controller.stop();
+
+    expect(h.uploadApi.completeUpload.mock.calls[0][2]).toBe(10_000);
+    expect(h.backupStore.markBackupAvailable).toHaveBeenCalledWith(
+      "session-1:segment-primary",
+      10_000,
+    );
+  });
+
   it("does not charge a healthy slot for the time a sibling's recorder took to stop", async () => {
     const h = makeHarness();
     await h.controller.start([slotSpec(1), slotSpec(2)], START_OPTS);

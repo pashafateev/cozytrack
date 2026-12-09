@@ -161,6 +161,25 @@ describe("CozyRecorder", () => {
     expect(await blob.text()).toBe("head-tail");
   });
 
+  it("announces when the recorder ends on its own, but not on a requested stop", async () => {
+    const ended = vi.fn();
+    const selfEnding = new CozyRecorder(fakeStream());
+    selfEnding.onEnded(ended);
+    await selfEnding.start(5000);
+    FakeMediaRecorder.instances[0].stop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ended).toHaveBeenCalledTimes(1);
+
+    const requested = vi.fn();
+    const stoppedByUser = new CozyRecorder(fakeStream());
+    stoppedByUser.onEnded(requested);
+    await stoppedByUser.start(5000);
+    const stopping = stoppedByUser.stop();
+    await vi.advanceTimersByTimeAsync(0);
+    await stopping;
+    expect(requested).not.toHaveBeenCalled();
+  });
+
   it("skips empty chunks", async () => {
     const recorder = new CozyRecorder(fakeStream());
     const indexes: number[] = [];
