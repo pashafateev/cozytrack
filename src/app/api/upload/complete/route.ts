@@ -30,19 +30,38 @@ const RECORDER_FIGURES_ALL_EMPTY = {
   encoderFamily: null,
 } as const;
 
+const RECORDER_FIGURES_SELECT = {
+  durationMs: true,
+  captureWallDurationMs: true,
+  driftPpm: true,
+  driftStdErrPpm: true,
+  driftSampleCount: true,
+  driftSpanMs: true,
+  driftEndpointPpm: true,
+  recorderUserAgent: true,
+  encodedMediaDurationMs: true,
+  encoderFamily: true,
+} as const;
+
+type Measured = {
+  encodedMediaDurationMs?: number | null;
+  encoderFamily?: string | null;
+};
+
 /**
  * The full completion did not apply: the segment was completed or failed
  * meanwhile, or recovery is rebuilding it from chunks. Brings it to complete
- * if it still can be, with only the figures that describe the recorder
- * itself. Returns false when the segment has failed.
+ * if it still can be, then stores whichever figures still apply. Returns
+ * false when the segment has failed.
  */
-async function completeWithRecorderFiguresOnly(
+async function settleAfterLostUpdate(
   segmentId: string,
   durationMs: unknown,
   captureStats: ReturnType<typeof sanitizeCaptureStats>,
+  measured: Measured,
 ): Promise<boolean> {
   try {
-    // Still open, so recovery marked it: complete it without upload-bound
+    // Still open, so recovery marked it as rebuilt: complete it without
     // figures. Recovery's own later status update is conditional and yields.
     await db.trackSegment.update({
       where: { id: segmentId, status: { notIn: ["complete", "failed"] } },
@@ -56,41 +75,74 @@ async function completeWithRecorderFiguresOnly(
     });
     if (current?.status !== "complete") return false;
   }
-  await fillRecorderFigures(segmentId, durationMs, captureStats);
+  await fillFigures(segmentId, durationMs, captureStats, measured);
   return true;
 }
 
+function withoutNulls(values: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(values).filter(
+      ([, value]) => value !== null && value !== undefined,
+    ),
+  );
+}
+
 /**
- * Gives a segment that recovery completed the figures only the recorder has.
+ * Gives an already-complete segment the figures only this request has.
  * Recovery knows neither the duration nor the capture stats, so a row it
  * completed carries none of them, and without this they are lost for good.
- * The filter requires every column a completion can write to be empty, and
- * only non-null values are written, so nothing an earlier recorder request
- * saved can be overwritten or blanked — which also makes retries harmless.
+ *
+ * Which figures apply depends on where the audio came from:
+ * - not rebuilt from chunks: the stored file is the browser's own upload, so
+ *   the whole report applies, measured duration and drift included;
+ * - rebuilt from chunks: only what describes the recorder itself. The drift
+ *   figures describe the browser's full capture, and the rebuilt file may
+ *   have gaps.
+ *
+ * Both writes are conditional. Each requires every column a completion can
+ * write to be empty, and only non-null values are written, so nothing an
+ * earlier request saved can be overwritten or blanked — which also makes
+ * retries harmless. The first also requires the rebuilt marker to be unset
+ * in the same statement, so it cannot land on a segment recovery is
+ * replacing.
  */
-async function fillRecorderFigures(
+async function fillFigures(
   segmentId: string,
   durationMs: unknown,
   captureStats: ReturnType<typeof sanitizeCaptureStats>,
+  measured: Measured,
 ): Promise<void> {
-  // Only what describes the recorder itself. The drift figures describe the
-  // browser's full capture, and a segment recovery completed may have been
-  // built from chunk parts with gaps: they are not offered.
-  const fill = Object.fromEntries(
-    Object.entries({
-      durationMs: typeof durationMs === "number" ? durationMs : null,
-      captureWallDurationMs: captureStats?.captureWallDurationMs ?? null,
-      recorderUserAgent: captureStats?.recorderUserAgent ?? null,
-    }).filter(([, value]) => value !== null && value !== undefined),
-  );
-  if (Object.keys(fill).length === 0) return;
-  try {
-    await db.trackSegment.update({
-      where: { id: segmentId, status: "complete", ...RECORDER_FIGURES_ALL_EMPTY },
-      data: fill,
-    });
-  } catch (error) {
-    if ((error as { code?: string })?.code !== "P2025") throw error;
+  const duration = typeof durationMs === "number" ? durationMs : null;
+  const attempts = [
+    {
+      where: { recoveredFromChunks: false },
+      data: withoutNulls({ durationMs: duration, ...(captureStats ?? {}), ...measured }),
+    },
+    {
+      where: {},
+      data: withoutNulls({
+        durationMs: duration,
+        captureWallDurationMs: captureStats?.captureWallDurationMs ?? null,
+        recorderUserAgent: captureStats?.recorderUserAgent ?? null,
+      }),
+    },
+  ];
+  for (const attempt of attempts) {
+    if (Object.keys(attempt.data).length === 0) continue;
+    try {
+      await db.trackSegment.update({
+        where: {
+          id: segmentId,
+          status: "complete",
+          ...attempt.where,
+          ...RECORDER_FIGURES_ALL_EMPTY,
+        },
+        data: attempt.data,
+      });
+      return;
+    } catch (error) {
+      if ((error as { code?: string })?.code !== "P2025") throw error;
+    }
   }
 }
 
@@ -109,7 +161,7 @@ async function measureMedia(
   trackId: string,
   segmentId: string,
   recorderUserAgent: string | null,
-): Promise<{ encodedMediaDurationMs?: number | null; encoderFamily?: string | null }> {
+): Promise<Measured> {
   const budget = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -198,7 +250,13 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
 
     const existingSegment = await db.trackSegment.findUnique({
       where: { id: segmentId },
-      select: { trackId: true, status: true, segmentIndex: true },
+      select: {
+        trackId: true,
+        status: true,
+        segmentIndex: true,
+        recoveredFromChunks: true,
+        ...RECORDER_FIGURES_SELECT,
+      },
     });
     if (!existingSegment) {
       return NextResponse.json({ error: "Track segment not found" }, { status: 404 });
@@ -220,8 +278,26 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     // completions, which did not record the segment themselves.
     const captureStats = sanitizeCaptureStats(body?.captureStats);
     if (existingSegment.status === "complete") {
-      // Possibly completed by recovery before this request arrived.
-      await fillRecorderFigures(segmentId, durationMs, captureStats);
+      // Possibly completed by recovery before this request arrived. If the
+      // row carries no figures yet and recovery did not rebuild the audio,
+      // the stored file is still the browser's upload: measure it, so the
+      // late report is kept whole. (A row that already has figures is a
+      // retry, and is neither measured nor touched.)
+      const untouched = Object.keys(RECORDER_FIGURES_ALL_EMPTY).every(
+        (field) =>
+          (existingSegment as Record<string, unknown>)[field] === null ||
+          (existingSegment as Record<string, unknown>)[field] === undefined,
+      );
+      const measured =
+        untouched && !existingSegment.recoveredFromChunks
+          ? await measureMedia(
+              sessionId,
+              trackId,
+              segmentId,
+              captureStats?.recorderUserAgent ?? null,
+            )
+          : {};
+      await fillFigures(segmentId, durationMs, captureStats, measured);
     } else {
       // Measured before the segment is published as complete: from then on a
       // concurrent completion may materialize the logical track over the
@@ -259,7 +335,7 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         });
       } catch (error) {
         if ((error as { code?: string })?.code !== "P2025") throw error;
-        if (!(await completeWithRecorderFiguresOnly(segmentId, durationMs, captureStats))) {
+        if (!(await settleAfterLostUpdate(segmentId, durationMs, captureStats, measured))) {
           return NextResponse.json(
             { error: "Track segment is terminal" },
             { status: 409 },
