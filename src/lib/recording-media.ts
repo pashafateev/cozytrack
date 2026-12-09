@@ -19,6 +19,7 @@ export type ObjectRangeReader = (
   start: number,
   end: number,
   ifMatch?: string,
+  signal?: AbortSignal,
 ) => Promise<{ bytes: Uint8Array; totalSize: number | null; etag?: string }>;
 
 export type MeasureStoredWebmDeps = {
@@ -27,6 +28,8 @@ export type MeasureStoredWebmDeps = {
   tailBytes?: number;
   scanChunkBytes?: number;
   maxScanBytes?: number;
+  /** Cancels the measurement: checked before, and passed to, every read. */
+  signal?: AbortSignal;
 };
 
 export type MeasuredRecording = {
@@ -69,13 +72,18 @@ export async function measureStoredWebm(
   key: string,
   deps: MeasureStoredWebmDeps = {},
 ): Promise<WebmTimeline | null> {
-  const readRange = deps.readRange ?? getObjectRange;
+  const readObjectRange = deps.readRange ?? getObjectRange;
   const headBytes = deps.headBytes ?? HEAD_BYTES;
   const tailBytes = deps.tailBytes ?? TAIL_BYTES;
   const scanChunkBytes = deps.scanChunkBytes ?? SCAN_CHUNK_BYTES;
   const maxScanBytes = deps.maxScanBytes ?? MAX_SCAN_BYTES;
+  const signal = deps.signal;
+  const readRange = (start: number, end: number, ifMatch?: string) => {
+    signal?.throwIfAborted();
+    return readObjectRange(key, start, end, ifMatch, signal);
+  };
 
-  const head = await readRange(key, 0, headBytes - 1);
+  const head = await readRange(0, headBytes - 1);
   const totalSize = head.totalSize ?? head.bytes.length;
   const version = head.etag;
   let timeline: WebmTimeline | null = null;
@@ -83,16 +91,13 @@ export async function measureStoredWebm(
   if (totalSize <= head.bytes.length) {
     timeline = wholeFileTimeline([head.bytes]);
   } else if (totalSize <= headBytes + tailBytes) {
-    const rest = await readRange(key, head.bytes.length, totalSize - 1, version);
+    const rest = await readRange(head.bytes.length, totalSize - 1, version);
     timeline = wholeFileTimeline([head.bytes, rest.bytes]);
   } else {
-    const tail = await readRange(
-      key,
-      totalSize - tailBytes,
-      totalSize - 1,
-      version,
-    );
-    timeline = measureWebmTimelineFromEnds(head.bytes, tail.bytes);
+    const tail = await readRange(totalSize - tailBytes, totalSize - 1, version);
+    timeline = measureWebmTimelineFromEnds(head.bytes, tail.bytes, {
+      fileSize: totalSize,
+    });
     if (!timeline && totalSize <= maxScanBytes) {
       const reader = new WebmTimelineReader();
       reader.push(head.bytes);
@@ -102,7 +107,7 @@ export async function measureStoredWebm(
         start += scanChunkBytes
       ) {
         const end = Math.min(start + scanChunkBytes, totalSize) - 1;
-        reader.push((await readRange(key, start, end, version)).bytes);
+        reader.push((await readRange(start, end, version)).bytes);
       }
       timeline = reader.atElementBoundary ? reader.snapshot() : null;
     }

@@ -15,10 +15,15 @@ export async function POST(req: NextRequest) {
   return response;
 }
 
+// The upload has already succeeded by the time the file is measured, so the
+// measurement gets a fixed time budget and never more. Typical cost is two
+// small range reads.
+const MEDIA_MEASUREMENT_TIMEOUT_MS = 8_000;
+
 /**
  * Measures the encoded media duration from the stored segment file — never
- * from the client. Purely observational: a failure here leaves the fields
- * unset and must not affect the completion.
+ * from the client. Purely observational: a failure, or running out of its
+ * time budget, leaves the fields unset and must not affect the completion.
  */
 async function measureMedia(
   sessionId: string,
@@ -26,13 +31,25 @@ async function measureMedia(
   segmentId: string,
   recorderUserAgent: string | null,
 ): Promise<{ encodedMediaDurationMs?: number | null; encoderFamily?: string | null }> {
+  const budget = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const measured = await measureSegmentRecording(
-      sessionId,
-      trackId,
-      segmentId,
-      recorderUserAgent,
-    );
+    // Raced as well as cancelled: the signal stops cooperative work, the race
+    // returns control even if a read ignores it.
+    const measured = await Promise.race([
+      measureSegmentRecording(sessionId, trackId, segmentId, recorderUserAgent, {
+        signal: budget.signal,
+      }),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const error = new Error(
+            `media measurement exceeded ${MEDIA_MEASUREMENT_TIMEOUT_MS} ms`,
+          );
+          budget.abort(error);
+          reject(error);
+        }, MEDIA_MEASUREMENT_TIMEOUT_MS);
+      }),
+    ]);
     if (
       measured.encodedMediaDurationMs === null &&
       measured.encoderFamily === null
@@ -46,6 +63,8 @@ async function measureMedia(
       error,
     );
     return {};
+  } finally {
+    clearTimeout(timer);
   }
 }
 

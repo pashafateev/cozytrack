@@ -275,7 +275,8 @@ export async function getObjectRange(
   key: string,
   start: number,
   end: number,
-  ifMatch?: string
+  ifMatch?: string,
+  abortSignal?: AbortSignal
 ): Promise<{ bytes: Uint8Array; totalSize: number | null; etag?: string }> {
   const response = await s3.send(
     new GetObjectCommand({
@@ -283,7 +284,8 @@ export async function getObjectRange(
       Key: key,
       Range: `bytes=${start}-${end}`,
       ...(ifMatch ? { IfMatch: ifMatch } : {}),
-    })
+    }),
+    { abortSignal }
   );
   const body = response.Body;
   if (!body) {

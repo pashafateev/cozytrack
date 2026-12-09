@@ -73,6 +73,9 @@ export class CaptureMeter {
   private stopRequestedAt: number | null = null;
   private broken = false;
   private latestMediaMs: number | null = null;
+  // Timestamp of the first packet. Media timelines need not start at zero,
+  // and that offset is not captured audio.
+  private mediaStartMs = 0;
 
   constructor(options: { now: () => number; userAgent?: string | null }) {
     this.now = options.now;
@@ -99,7 +102,9 @@ export class CaptureMeter {
         this.broken = true;
         return;
       }
-      this.record(wallMs, this.reader.snapshot().mediaEndMs);
+      const timeline = this.reader.snapshot();
+      this.mediaStartMs = timeline.firstPacketPtsMs ?? 0;
+      this.record(wallMs, timeline.mediaEndMs);
     });
   }
 
@@ -124,7 +129,8 @@ export class CaptureMeter {
     let driftEndpointPpm: number | null = null;
     let driftStdErrPpm = drift.driftStdErrPpm;
     if (!this.broken && captureWallMs !== null && captureWallMs > 0 && this.latestMediaMs !== null) {
-      driftEndpointPpm = ((this.latestMediaMs - captureWallMs) / captureWallMs) * 1e6;
+      const capturedMediaMs = this.latestMediaMs - this.mediaStartMs;
+      driftEndpointPpm = ((capturedMediaMs - captureWallMs) / captureWallMs) * 1e6;
       if (drift.driftPpm !== null && driftStdErrPpm !== null) {
         const tolerancePpm = (ENDPOINT_TOLERANCE_MS / captureWallMs) * 1e6;
         const disagreementPpm = Math.max(

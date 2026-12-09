@@ -152,6 +152,14 @@ export class WebmTimelineReader {
     );
   }
 
+  /**
+   * Stream offset of the furthest end any sized container has declared so
+   * far, or 0 when none has. A file shorter than this is truncated.
+   */
+  get declaredEndOffset(): number {
+    return this.declaredEnd;
+  }
+
   /** Bytes consumed so far: a measure of parsing work done. */
   get consumedBytes(): number {
     return this.offset;
@@ -329,16 +337,24 @@ export function measureWebmTimeline(file: Uint8Array): WebmTimeline {
  * candidates is capped at a few times the tail's length, so the search stays
  * linear; past the cap it gives up and returns null. `cost`, when given,
  * receives the bytes parsed.
+ *
+ * The tail is validated on its own, so it cannot see that a sized Segment in
+ * the head declared more than the file holds — whole trailing clusters lost.
+ * Pass `fileSize` to have that checked against the head's declared end.
  */
 export function measureWebmTimelineFromEnds(
   head: Uint8Array,
   tail: Uint8Array,
-  cost?: { parsedBytes: number },
+  options: { fileSize?: number; cost?: { parsedBytes: number } } = {},
 ): WebmTimeline | null {
+  const { fileSize, cost } = options;
   const headReader = new WebmTimelineReader();
   headReader.push(head);
   const start = headReader.snapshot();
   if (headReader.invalid || start.firstPacketPtsMs === null) return null;
+  if (fileSize !== undefined && headReader.declaredEndOffset > fileSize) {
+    return null;
+  }
 
   let budget = tail.length * TAIL_PARSE_BUDGET_FACTOR;
   for (let i = 0; i + CLUSTER_ID_BYTES.length <= tail.length && budget > 0; i += 1) {
