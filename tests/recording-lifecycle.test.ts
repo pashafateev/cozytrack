@@ -1177,8 +1177,31 @@ describe("RecordingLifecycleController late chunks from a failed stop", () => {
       segmentId: "segment-primary",
       chunkIndex: 3,
     });
-    // ...but it is not counted or uploaded as part of the new take.
+    // ...and sent to storage as a part of that same segment, where server
+    // recovery can use it...
+    expect(h.log).toContain("uploadChunk:https://s3.test/track-primary/3.webm");
+    // ...but it is not counted or tracked as part of the new take.
     expect(h.tracker.onChunkRecorded).not.toHaveBeenCalled();
+    expect(h.tracker.trackUpload).not.toHaveBeenCalled();
+  });
+
+  it("still uploads a late chunk when the slot has no local backup", async () => {
+    const h = makeHarness();
+    // Remote-only recording: local backup could not be initialized.
+    h.backupStore.startBackup.mockRejectedValueOnce(new Error("no storage"));
+    await h.controller.start([primarySpec()], START_OPTS);
+    h.advance(10_000);
+    h.recorders[0].stopError = new Error("MediaRecorder stop event did not arrive");
+    await h.controller.stop();
+    h.tracker.trackUpload.mockClear();
+    h.log.length = 0;
+
+    h.recorders[0].emit(new Blob(["late-tail"]), 3);
+    await settle();
+
+    // With no backup, the remote part is the only place the tail can live.
+    expect(h.log).toContain("uploadChunk:https://s3.test/track-primary/3.webm");
+    expect(h.backupStore.saveChunk).not.toHaveBeenCalled();
     expect(h.tracker.trackUpload).not.toHaveBeenCalled();
   });
 });

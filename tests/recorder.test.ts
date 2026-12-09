@@ -198,6 +198,21 @@ describe("CozyRecorder", () => {
     await expect(recorder.stop()).rejects.toMatchObject({ name: "NoRecordingDataError" });
   });
 
+  it("treats a recorder error before any audio as an empty capture", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    FakeMediaRecorder.finalData = "";
+    const recorder = new CozyRecorder(fakeStream());
+    await recorder.start(5000);
+    const native = FakeMediaRecorder.instances[0];
+    // error, an empty dataavailable, then stop: nothing was ever captured, so
+    // there is nothing to recover and the slot must be concluded, not kept.
+    native.emit("error");
+    native.stop();
+    await vi.advanceTimersByTimeAsync(0);
+
+    await expect(recorder.stop()).rejects.toMatchObject({ name: "NoRecordingDataError" });
+  });
+
   it("says why the recorder ended on its own", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const reasons: string[] = [];
