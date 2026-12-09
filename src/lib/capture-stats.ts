@@ -50,6 +50,7 @@ export class CaptureMeter {
   private startedAt: number | null = null;
   private stopRequestedAt: number | null = null;
   private broken = false;
+  private lastObservedMediaMs: number | null = null;
 
   constructor(options: { now: () => number; userAgent?: string | null }) {
     this.now = options.now;
@@ -85,9 +86,16 @@ export class CaptureMeter {
           return;
         }
         const mediaMs = this.reader.snapshot().mediaEndMs;
-        if (wallMs !== null && mediaMs !== null) {
-          this.estimator.add(wallMs, mediaMs);
-        }
+        // Only a chunk that completed at least one new packet moved the media
+        // clock. One that carried metadata or part of a block leaves the old
+        // media time standing; pairing that with a new arrival time would be
+        // a false observation.
+        const advanced =
+          mediaMs !== null &&
+          (this.lastObservedMediaMs === null || mediaMs > this.lastObservedMediaMs);
+        if (!advanced) return;
+        this.lastObservedMediaMs = mediaMs;
+        if (wallMs !== null) this.estimator.add(wallMs, mediaMs);
       })
       .catch(() => {
         this.broken = true;

@@ -131,6 +131,11 @@ export function encoderFamily(
   return null;
 }
 
+// No recording runs for a week. Timestamps come from an uploaded file, so a
+// larger figure is a malformed file — and one that would overflow the 32-bit
+// duration column.
+const MAX_MEDIA_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
+
 const NOT_MEASURED: MeasuredRecording = {
   encodedMediaDurationMs: null,
   encoderFamily: null,
@@ -184,7 +189,10 @@ export async function measureSegmentRecording(
 
   const durationMs = timeline.mediaEndMs! - (timeline.firstPacketPtsMs ?? 0);
   return {
-    encodedMediaDurationMs: durationMs > 0 ? Math.round(durationMs) : null,
+    encodedMediaDurationMs:
+      durationMs > 0 && durationMs <= MAX_MEDIA_DURATION_MS
+        ? Math.round(durationMs)
+        : null,
     encoderFamily: encoderFamily(timeline, recorderUserAgent),
   };
 }

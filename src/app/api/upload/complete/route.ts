@@ -128,16 +128,36 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         segmentId,
         captureStats?.recorderUserAgent ?? null,
       );
-      await db.trackSegment.update({
-        where: { id: segmentId },
-        data: {
-          status: "complete",
-          durationMs: durationMs ?? null,
-          completedAt: new Date(),
-          ...(captureStats ?? {}),
-          ...measured,
-        },
-      });
+      // The status was read before the storage reads above. Complete the
+      // segment only if it is still eligible, so a segment that recovery
+      // failed, or a concurrent request completed, in the meantime is not
+      // overwritten.
+      try {
+        await db.trackSegment.update({
+          where: { id: segmentId, status: { notIn: ["complete", "failed"] } },
+          data: {
+            status: "complete",
+            durationMs: durationMs ?? null,
+            completedAt: new Date(),
+            ...(captureStats ?? {}),
+            ...measured,
+          },
+        });
+      } catch (error) {
+        if ((error as { code?: string })?.code !== "P2025") throw error;
+        const current = await db.trackSegment.findUnique({
+          where: { id: segmentId },
+          select: { status: true },
+        });
+        if (current?.status !== "complete") {
+          return NextResponse.json(
+            { error: "Track segment is terminal" },
+            { status: 409 },
+          );
+        }
+        // Completed concurrently: that completion's figures stand, and this
+        // request continues as a retry of an already-complete segment.
+      }
     }
 
     const segments = await db.trackSegment.findMany({
