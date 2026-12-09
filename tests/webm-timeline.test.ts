@@ -134,3 +134,76 @@ describe("WebM timeline edge cases", () => {
     expect(cut.mediaEndMs).toBeGreaterThan(2000);
   });
 });
+
+// Hand-built WebM pieces for cases no recorder produces on demand.
+const EBML_HEADER = [0x1a, 0x45, 0xdf, 0xa3, 0x80];
+const SEGMENT_UNKNOWN = [0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+const CLUSTER_ID = [0x1f, 0x43, 0xb6, 0x75];
+const CLUSTER_UNKNOWN = [...CLUSTER_ID, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+const TIMESTAMP_ZERO = [0xe7, 0x81, 0x00];
+/** A SimpleBlock on track 1 holding a one-byte packet, at a relative time. */
+function block(relativeMs: number): number[] {
+  return [0xa3, 0x85, 0x81, (relativeMs >> 8) & 0xff, relativeMs & 0xff, 0x80, 0xf8];
+}
+
+describe("sized containers", () => {
+  it("reads an ffmpeg-remuxed file with sized elements to a clean end", () => {
+    const bytes = new Uint8Array(
+      readFileSync(path.resolve(__dirname, "fixtures/webm/chromium-remuxed.webm")),
+    );
+    const reader = new WebmTimelineReader();
+    reader.push(bytes);
+
+    expect(reader.atElementBoundary).toBe(true);
+    expect(reader.snapshot().packetCount).toBe(41);
+    expect(reader.snapshot().lastPacketPtsMs).toBe(2399);
+  });
+
+  it("is not at a clean end when a sized cluster is cut between whole blocks", () => {
+    const blocks = [block(0), block(20), block(40)];
+    const payload = [...TIMESTAMP_ZERO, ...blocks.flat()];
+    const whole = [
+      ...EBML_HEADER,
+      ...SEGMENT_UNKNOWN,
+      ...CLUSTER_ID,
+      0x80 | payload.length,
+      ...payload,
+    ];
+
+    const complete = new WebmTimelineReader();
+    complete.push(new Uint8Array(whole));
+    expect(complete.atElementBoundary).toBe(true);
+    expect(complete.snapshot().packetCount).toBe(3);
+
+    // Drop the last block: every remaining element is whole, but the cluster
+    // declared more than the file holds.
+    const cut = new WebmTimelineReader();
+    cut.push(new Uint8Array(whole.slice(0, whole.length - blocks[2]!.length)));
+    expect(cut.snapshot().packetCount).toBe(2);
+    expect(cut.atElementBoundary).toBe(false);
+  });
+});
+
+describe("tail search cost", () => {
+  it("stops after a bounded amount of parsing when many cluster candidates fail late", () => {
+    const head = new Uint8Array([
+      ...EBML_HEADER,
+      ...SEGMENT_UNKNOWN,
+      ...CLUSTER_UNKNOWN,
+      ...TIMESTAMP_ZERO,
+      ...block(0),
+    ]);
+    // 2000 real cluster starts, then one invalid byte at the very end: every
+    // candidate parses the whole rest of the tail before failing. Unbounded,
+    // that is about 44 MB of parsing for a 44 kB tail.
+    const unit = [...CLUSTER_UNKNOWN, ...TIMESTAMP_ZERO, ...block(0)];
+    const tail = new Uint8Array(unit.length * 2000 + 1);
+    for (let i = 0; i < 2000; i += 1) tail.set(unit, i * unit.length);
+
+    const cost = { parsedBytes: 0 };
+    expect(measureWebmTimelineFromEnds(head, tail, cost)).toBeNull();
+    expect(cost.parsedBytes).toBeGreaterThan(0);
+    expect(cost.parsedBytes).toBeLessThanOrEqual(tail.length * 5);
+  });
+});
+

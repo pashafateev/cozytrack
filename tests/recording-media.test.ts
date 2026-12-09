@@ -121,6 +121,22 @@ describe("measureStoredWebm", () => {
     expect(await measureStoredWebm("key", { readRange, ...windows })).toBeNull();
   });
 
+  it("reports nothing for a file cut between whole blocks of a sized cluster", async () => {
+    // EBML header, unknown-size Segment, then a Cluster declaring 24 bytes
+    // (timestamp + three blocks) of which only the first two blocks exist.
+    const block = (ms: number) => [0xa3, 0x85, 0x81, 0x00, ms, 0x80, 0xf8];
+    const file = new Uint8Array([
+      0x1a, 0x45, 0xdf, 0xa3, 0x80,
+      0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0x1f, 0x43, 0xb6, 0x75, 0x80 | 24,
+      0xe7, 0x81, 0x00,
+      ...block(0), ...block(20),
+    ]);
+    const { readRange } = rangeReaderOver(file);
+
+    expect(await measureStoredWebm("key", { readRange })).toBeNull();
+  });
+
   it("reports nothing for a file whose tail is corrupt", async () => {
     const file = fixtureBytes("webkit").slice();
     file.fill(0, file.length - 200);

@@ -7,3 +7,8 @@ decode (sample count). `chunkSizes` are the byte sizes of the `dataavailable`
 chunks, in order; concatenated they are the `.webm` file.
 
 Chromium writes 60 ms Opus packets. WebKit writes 2.5 ms packets.
+
+`chromium-remuxed.webm` is `chromium.webm` passed through
+`ffmpeg -i chromium.webm -c copy -fflags +bitexact`. Unlike the live recorder
+files it has sized Segment and Cluster elements, a SeekHead and Cues, as the
+merged multi-segment track does.
