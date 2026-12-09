@@ -22,8 +22,8 @@ export type RecorderEndReason = "ended" | "error";
  * and nothing to recover.
  */
 export class NoRecordingDataError extends Error {
-  constructor() {
-    super("No recording data was captured");
+  constructor(cause?: Error) {
+    super("No recording data was captured", cause ? { cause } : undefined);
     this.name = "NoRecordingDataError";
   }
 }
@@ -178,8 +178,11 @@ export class CozyRecorder {
     resolve: (blob: Blob) => void,
     reject: (error: Error) => void,
   ): void {
-    if (this.recorderError) reject(this.recorderError);
-    else if (this.allChunks.length === 0) reject(new NoRecordingDataError());
+    // Checked first: with nothing captured there is nothing to recover,
+    // whether the recorder merely ended or failed outright.
+    if (this.allChunks.length === 0) {
+      reject(new NoRecordingDataError(this.recorderError ?? undefined));
+    } else if (this.recorderError) reject(this.recorderError);
     else resolve(this.getBlob());
   }
 

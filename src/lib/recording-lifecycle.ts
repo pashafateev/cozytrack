@@ -689,25 +689,43 @@ export class RecordingLifecycleController {
   }
 
   /**
-   * A chunk from a slot whose stop already failed. The slot's backup is being
-   * kept for recovery, so the chunk is added to it. It is not uploaded or
-   * counted: the upload tracker is shared, and may by now be tracking a new
-   * take that this audio is no part of.
+   * A chunk from a slot whose stop already failed. That slot is headed for
+   * recovery, so the chunk is kept everywhere recovery looks: in the slot's
+   * local backup when it has one, and in storage as a part of the same
+   * segment, sent with the slot's own credentials. Remote-only slots have no
+   * backup, so the upload is then the only copy.
+   *
+   * It is never counted or tracked: the upload tracker is shared, and may by
+   * now be tracking a new take that this audio is no part of.
    */
   private keepLateChunk(slot: SlotState, chunk: Blob, index: number): void {
-    if (!slot.backupId) return;
-    void this.deps.backupStore
-      .saveChunk({
-        sessionId: this.deps.sessionId,
-        trackId: slot.trackId,
-        segmentId: slot.segmentId,
-        chunkIndex: index,
-        chunk,
-        capturedAt: new Date(),
-      })
-      .catch((backupErr) => {
-        console.error("Failed to keep late recording chunk in local backup:", backupErr);
-      });
+    if (slot.backupId) {
+      void this.deps.backupStore
+        .saveChunk({
+          sessionId: this.deps.sessionId,
+          trackId: slot.trackId,
+          segmentId: slot.segmentId,
+          chunkIndex: index,
+          chunk,
+          capturedAt: new Date(),
+        })
+        .catch((backupErr) => {
+          console.error("Failed to keep late recording chunk in local backup:", backupErr);
+        });
+    }
+    void (async () => {
+      const url = await this.deps.uploadApi.getPresignedUploadUrl(
+        this.deps.sessionId,
+        slot.trackId,
+        index,
+        undefined,
+        { segmentId: slot.segmentId },
+        slot.uploadToken,
+      );
+      await this.deps.uploadApi.uploadChunk(url, chunk);
+    })().catch((uploadErr) => {
+      console.error("Failed to upload late recording chunk:", uploadErr);
+    });
   }
 
   // ---- Stop pipeline ----
