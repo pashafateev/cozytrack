@@ -53,6 +53,11 @@ export interface RecorderLike {
   onChunk(callback: (chunk: Blob, index: number) => void): void;
   start(timeSliceMs?: number): Promise<void>;
   stop(): Promise<Blob>;
+  /**
+   * Optional: reports the recorder ending on its own, before stop(), and
+   * whether it simply ended (its input went away) or failed.
+   */
+  onEnded?(callback: (reason: "ended" | "error") => void): void;
 }
 
 export interface RecordingUploadApi {
@@ -156,6 +161,16 @@ export interface RecordingLifecycleCallbacks {
   onBackupError?(message: string | null): void;
   /** A slot's local backup could not be initialized; recording continues remote-only. */
   onBackupUnavailable?(spec: RecordingSlotSpec): void;
+  /**
+   * A slot's recorder stopped on its own while the take was active (its input
+   * track ended, or the recorder failed). That channel is no longer capturing;
+   * siblings are unaffected. Fired once per slot.
+   *
+   * "ended": what was captured is saved normally when the take is stopped.
+   * "error": the recording is cut short and will not be published; its audio
+   * is in the local backup for recovery.
+   */
+  onRecorderEnded?(spec: RecordingSlotSpec, reason: "ended" | "error"): void;
   /** Structured timing diagnostics (issue #7's ?timing=1 instrumentation). */
   onTiming?(event: Record<string, unknown>): void;
 }
@@ -215,6 +230,13 @@ type SlotState = {
   backupId: string | null;
   /** Stamped immediately before recorder.start(). */
   startedAtMs: number;
+  /** Stamped if the recorder ended on its own, before stop was requested. */
+  endedAtMs: number | null;
+  /**
+   * Set once the slot's stop has failed. Its recorder may still deliver a
+   * chunk later; by then the shared upload tracker can belong to another take.
+   */
+  closed: boolean;
 };
 
 /** Tags a start failure with the pipeline stage that caused it. */
@@ -225,6 +247,11 @@ class SlotStartError extends Error {
   ) {
     super(`Recording slot failed to start at ${stage}`, { cause });
   }
+}
+
+/** True for a recorder stop that failed because no audio was captured. */
+function isNoRecordingData(error: unknown): boolean {
+  return error instanceof Error && error.name === "NoRecordingDataError";
 }
 
 function backupErrorMessage(error: unknown): string {
@@ -342,10 +369,12 @@ export class RecordingLifecycleController {
     try {
       // Stop every recorder independently — one channel dying mid-stop must
       // not cost the sibling its capture.
+      // Stamped before waiting on any recorder: a slot's duration must not
+      // include however long it, or a sibling, takes to deliver its stop.
+      const stopRequestedAtMs = this.now();
       const stopResults = await Promise.allSettled(
         slots.map((slot) => slot.recorder.stop()),
       );
-      const stoppedAtMs = this.now();
       // Recording is done: freeze the progress denominator (the final merged
       // blobs below still grow it explicitly).
       this.deps.tracker.freezeRecorded();
@@ -354,18 +383,22 @@ export class RecordingLifecycleController {
         slots.map((slot, index) => {
           const stopResult = stopResults[index];
           if (stopResult.status === "rejected") {
+            slot.closed = true;
             console.error(
               `Failed to stop recorder for slot ${slot.key}:`,
               stopResult.reason,
             );
-            return this.handleSlotFailure(slot, stopResult.reason).then(
-              () => false,
-            );
+            return (
+              isNoRecordingData(stopResult.reason)
+                ? this.concludeEmptySlot(slot, stopResult.reason)
+                : this.handleSlotFailure(slot, stopResult.reason)
+            ).then(() => false);
           }
           return this.finalizeSlot(
             slot,
             stopResult.value,
-            stoppedAtMs - slot.startedAtMs,
+            // A recorder that ended early captured only up to that point.
+            (slot.endedAtMs ?? stopRequestedAtMs) - slot.startedAtMs,
           );
         }),
       );
@@ -453,8 +486,15 @@ export class RecordingLifecycleController {
       uploadToken,
       backupId,
       startedAtMs: 0,
+      endedAtMs: null,
+      closed: false,
     };
     recorder.onChunk((chunk, index) => this.handleChunk(slot, chunk, index));
+    recorder.onEnded?.((reason) => {
+      if (slot.endedAtMs !== null) return;
+      slot.endedAtMs = this.now();
+      this.deps.callbacks?.onRecorderEnded?.(spec, reason);
+    });
 
     slot.startedAtMs = this.now();
     this.deps.callbacks?.onTiming?.({
@@ -514,22 +554,34 @@ export class RecordingLifecycleController {
   private async rollbackPartialStart(started: SlotState[]): Promise<void> {
     if (started.length === 0) return;
     this.deps.tracker.freezeRecorded();
+    const stopRequestedAtMs = this.now();
     await Promise.allSettled(
       started.map(async (slot) => {
         let blob: Blob | null = null;
         try {
           blob = await slot.recorder.stop();
         } catch (stopErr) {
+          slot.closed = true;
           console.error("Failed to stop partial slot recorder:", stopErr);
           // No blob to finalize, but data may already be at risk (uploaded
           // chunks + local backup), so the server track deliberately stays
           // open for recovery — concluding it would let /complete delete the
           // chunk objects. Keep + surface the backup so the recovery panel
           // can re-drive the track in-session.
-          await this.handleSlotFailure(slot, stopErr);
+          // Unless it captured nothing at all: then there is nothing to
+          // recover, and the track is concluded like any other empty slot.
+          if (isNoRecordingData(stopErr)) {
+            await this.concludeEmptySlot(slot, stopErr);
+          } else {
+            await this.handleSlotFailure(slot, stopErr);
+          }
         }
         if (blob) {
-          await this.finalizeSlot(slot, blob, this.now() - slot.startedAtMs);
+          await this.finalizeSlot(
+            slot,
+            blob,
+            (slot.endedAtMs ?? stopRequestedAtMs) - slot.startedAtMs,
+          );
         }
       }),
     );
@@ -543,6 +595,10 @@ export class RecordingLifecycleController {
   // ---- Chunk pipeline ----
 
   private handleChunk(slot: SlotState, chunk: Blob, index: number): void {
+    if (slot.closed) {
+      this.keepLateChunk(slot, chunk, index);
+      return;
+    }
     const byteLength = chunk.size;
     this.deps.tracker.onChunkRecorded(byteLength);
     this.deps.callbacks?.onTiming?.({
@@ -629,6 +685,35 @@ export class RecordingLifecycleController {
     })();
 
     void this.deps.tracker.trackUpload(byteLength, uploadPromise);
+  }
+
+  /**
+   * A chunk from a slot whose stop already failed (the recorder's stop event
+   * did not arrive in time). The slot is over as far as the take goes: this
+   * chunk is not uploaded or counted, because the upload tracker is shared and
+   * may by now belong to another take.
+   *
+   * It is still added to the slot's local backup, best effort, so a tail that
+   * turns up late is not simply thrown away. That is deliberately all: no
+   * separate upload, no refresh of the studio, no coordination with a retry
+   * already under way. A browser delivering audio more than 30 s after being
+   * asked to stop has not been observed, and the earlier, fuller handling of
+   * it cost far more than the case is worth.
+   */
+  private keepLateChunk(slot: SlotState, chunk: Blob, index: number): void {
+    if (!slot.backupId) return;
+    void this.deps.backupStore
+      .saveChunk({
+        sessionId: this.deps.sessionId,
+        trackId: slot.trackId,
+        segmentId: slot.segmentId,
+        chunkIndex: index,
+        chunk,
+        capturedAt: new Date(),
+      })
+      .catch((backupErr) => {
+        console.error("Failed to keep late recording chunk in local backup:", backupErr);
+      });
   }
 
   // ---- Stop pipeline ----
@@ -730,6 +815,19 @@ export class RecordingLifecycleController {
       await this.handleSlotFailure(slot, err);
       return false;
     }
+  }
+
+  /**
+   * A slot whose recorder captured nothing. There is nothing to recover, so
+   * its (empty) backup is not put up as a failed one: the studio shows a
+   * single backup, and an empty one would hide a sibling's that has audio.
+   * The host is told through the error line, and the server track is
+   * concluded so it cannot sit in `recording`.
+   */
+  private async concludeEmptySlot(slot: SlotState, err: unknown): Promise<void> {
+    this.surfaceManifest(slot.key, null);
+    this.surfaceError(slot.key, backupErrorMessage(err));
+    await this.concludeAbandonedSlot(slot);
   }
 
   /** Keep the slot's backup for recovery and surface the failure in-session. */

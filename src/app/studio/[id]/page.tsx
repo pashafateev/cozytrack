@@ -1591,6 +1591,12 @@ function RoomContent({
           onBackupError: setBackupError,
           onBackupUnavailable: () =>
             showNotification("Local backup unavailable - remote upload only"),
+          onRecorderEnded: (spec, reason) =>
+            showNotification(
+              reason === "error"
+                ? `${spec.participantName}'s recorder failed - stop the take, then check for a local backup to recover`
+                : `${spec.participantName}'s recorder stopped unexpectedly - stop to save what was captured`,
+            ),
           onTiming: (event) => {
             if (!timingDebug) return;
             console.log(
