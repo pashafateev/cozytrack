@@ -44,6 +44,7 @@ describe("measureSegmentRecording", () => {
     expect(await measureSegmentRecording("s", "t", "t", null)).toEqual({
       encodedMediaDurationMs: 2459,
       encoderFamily: "chrome",
+      measuredFrom: "logical",
     });
   });
 
@@ -59,6 +60,7 @@ describe("measureSegmentRecording", () => {
     expect(await measureSegmentRecording("s", "t", "t", null)).toEqual({
       encodedMediaDurationMs: 2459,
       encoderFamily: "chrome",
+      measuredFrom: "source",
     });
   });
 
@@ -71,6 +73,7 @@ describe("measureSegmentRecording", () => {
     expect(await measureSegmentRecording("s", "t", "t", null)).toEqual({
       encodedMediaDurationMs: null,
       encoderFamily: null,
+      measuredFrom: null,
     });
   });
 
@@ -106,6 +109,7 @@ describe("measureSegmentRecording", () => {
     expect(await measureSegmentRecording("s", "t", "t", null)).toEqual({
       encodedMediaDurationMs: null,
       encoderFamily: null,
+      measuredFrom: null,
     });
   });
 });

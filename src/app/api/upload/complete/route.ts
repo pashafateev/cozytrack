@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { deleteTrackSegmentChunks } from "@/lib/s3";
+import {
+  deleteTrackSegmentChunks,
+  trackSegmentSourceRecordingExists,
+} from "@/lib/s3";
 import { resolvePrincipal, verifyRecordingUploadToken } from "@/lib/auth";
 import { materializeTrack } from "@/lib/track-materialization";
 import { recoverInterruptedTrackSegments } from "@/lib/recovery";
@@ -30,6 +33,64 @@ const RECORDER_FIGURES_ALL_EMPTY = {
   encoderFamily: null,
 } as const;
 
+/**
+ * Gives a segment that recovery completed the figures only the recorder has.
+ * Recovery knows neither the duration nor the capture stats, so a row it
+ * completed carries none of them, and without this they are lost for good.
+ * The filter requires every column a completion can write to be empty, and
+ * only non-null values are written, so nothing an earlier recorder request
+ * saved can be overwritten or blanked — which also makes retries harmless.
+ */
+async function fillRecorderFigures(
+  segmentId: string,
+  durationMs: unknown,
+  captureStats: ReturnType<typeof sanitizeCaptureStats>,
+): Promise<void> {
+  const fill = Object.fromEntries(
+    Object.entries({
+      durationMs: typeof durationMs === "number" ? durationMs : null,
+      ...(captureStats ?? {}),
+    }).filter(([, value]) => value !== null && value !== undefined),
+  );
+  if (Object.keys(fill).length === 0) return;
+  try {
+    await db.trackSegment.update({
+      where: { id: segmentId, status: "complete", ...RECORDER_FIGURES_ALL_EMPTY },
+      data: fill,
+    });
+  } catch (error) {
+    if ((error as { code?: string })?.code !== "P2025") throw error;
+  }
+}
+
+/**
+ * The file was measured at the logical key because no preserved source
+ * existed then. If one exists now, recovery wrote it in the meantime, and
+ * materialization will build the track from that source rather than from the
+ * file that was measured. The measurement is then dropped instead of being
+ * left to describe the wrong audio. Best effort, like the measurement itself.
+ */
+async function unbindStaleMeasurement(
+  sessionId: string,
+  trackId: string,
+  segmentId: string,
+): Promise<void> {
+  try {
+    if (!(await trackSegmentSourceRecordingExists(sessionId, trackId, segmentId))) {
+      return;
+    }
+    await db.trackSegment.update({
+      where: { id: segmentId },
+      data: { encodedMediaDurationMs: null, encoderFamily: null },
+    });
+  } catch (error) {
+    console.error(
+      `[complete] segment=${segmentId} could not re-check its measurement:`,
+      error,
+    );
+  }
+}
+
 // The upload has already succeeded by the time the file is measured, so the
 // measurement gets a fixed time budget and never more. Typical cost is two
 // small range reads.
@@ -45,7 +106,11 @@ async function measureMedia(
   trackId: string,
   segmentId: string,
   recorderUserAgent: string | null,
-): Promise<{ encodedMediaDurationMs?: number | null; encoderFamily?: string | null }> {
+): Promise<{
+  encodedMediaDurationMs?: number | null;
+  encoderFamily?: string | null;
+  measuredFrom?: "source" | "logical" | null;
+}> {
   const budget = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -149,14 +214,17 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       );
     }
 
-    if (existingSegment.status !== "complete") {
-      // Recorder-side measurements (issue #142). Absent on recovery
-      // completions, which did not record the segment themselves.
-      const captureStats = sanitizeCaptureStats(body?.captureStats);
+    // Recorder-side measurements (issue #142). Absent on recovery
+    // completions, which did not record the segment themselves.
+    const captureStats = sanitizeCaptureStats(body?.captureStats);
+    if (existingSegment.status === "complete") {
+      // Possibly completed by recovery before this request arrived.
+      await fillRecorderFigures(segmentId, durationMs, captureStats);
+    } else {
       // Measured before the segment is published as complete: from then on a
       // concurrent completion may materialize the logical track over the
       // default segment's key.
-      const measured = await measureMedia(
+      const { measuredFrom, ...measured } = await measureMedia(
         sessionId,
         trackId,
         segmentId,
@@ -166,6 +234,7 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       // segment only if it is still eligible, so a segment that recovery
       // failed, or a concurrent request completed, in the meantime is not
       // overwritten.
+      let completedHere = false;
       try {
         await db.trackSegment.update({
           where: { id: segmentId, status: { notIn: ["complete", "failed"] } },
@@ -177,6 +246,7 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
             ...measured,
           },
         });
+        completedHere = true;
       } catch (error) {
         if ((error as { code?: string })?.code !== "P2025") throw error;
         const current = await db.trackSegment.findUnique({
@@ -189,39 +259,14 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
             { status: 409 },
           );
         }
-        // Completed concurrently. If that was another request from the
-        // recorder, its figures stand. If it was recovery, which knows
-        // neither the duration nor the capture stats, the row carries none
-        // of them: fill in what only this request has, or it is lost for
-        // good. The filter requires every column this update can write to be
-        // empty, and only this request's non-null values are written, so
-        // nothing an earlier request saved can be overwritten or blanked.
-        // The server-measured fields are deliberately not offered: the file
-        // was measured before recovery ran, and recovery may have rebuilt it
-        // from chunk parts, so that measurement may describe a different file.
-        const offered = {
-          durationMs: durationMs ?? null,
-          ...(captureStats ?? {}),
-        };
-        const fill = Object.fromEntries(
-          Object.entries(offered).filter(
-            ([, value]) => value !== null && value !== undefined,
-          ),
-        );
-        try {
-          if (Object.keys(fill).length > 0) {
-            await db.trackSegment.update({
-              where: {
-                id: segmentId,
-                status: "complete",
-                ...RECORDER_FIGURES_ALL_EMPTY,
-              },
-              data: fill,
-            });
-          }
-        } catch (fillError) {
-          if ((fillError as { code?: string })?.code !== "P2025") throw fillError;
-        }
+        // Completed concurrently, possibly by recovery. The server-measured
+        // fields are deliberately not offered here: the file was measured
+        // before recovery ran, and recovery may have rebuilt it from chunk
+        // parts, so that measurement may describe a different file.
+        await fillRecorderFigures(segmentId, durationMs, captureStats);
+      }
+      if (completedHere && measuredFrom === "logical") {
+        await unbindStaleMeasurement(sessionId, trackId, segmentId);
       }
     }
 

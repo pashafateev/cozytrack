@@ -35,6 +35,11 @@ export type MeasureStoredWebmDeps = {
 export type MeasuredRecording = {
   encodedMediaDurationMs: number | null;
   encoderFamily: string | null;
+  /**
+   * Which stored object was measured: the segment's preserved raw source, or
+   * the logical key it first uploads to. Null when nothing was measured.
+   */
+  measuredFrom: "source" | "logical" | null;
 };
 
 // The header and first packets sit well inside 64 kB. A cluster cannot span
@@ -147,6 +152,7 @@ const MAX_MEDIA_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
 const NOT_MEASURED: MeasuredRecording = {
   encodedMediaDurationMs: null,
   encoderFamily: null,
+  measuredFrom: null,
 };
 
 /**
@@ -176,13 +182,16 @@ export async function measureSegmentRecording(
     trackSegmentSourceRecordingExists(sessionId, trackId, segmentId);
 
   let timeline: WebmTimeline | null;
+  let measuredFrom: "source" | "logical" = "source";
   try {
     if (await sourceExists()) {
       timeline = await measureStoredWebm(sourceKey, deps);
     } else {
       timeline = await measureStoredWebm(logicalKey, deps);
+      measuredFrom = "logical";
       if (await sourceExists()) {
         timeline = await measureStoredWebm(sourceKey, deps);
+        measuredFrom = "source";
       }
     }
   } catch (error) {
@@ -202,5 +211,6 @@ export async function measureSegmentRecording(
         ? Math.round(durationMs)
         : null,
     encoderFamily: encoderFamily(timeline, recorderUserAgent),
+    measuredFrom,
   };
 }
