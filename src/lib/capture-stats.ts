@@ -19,8 +19,8 @@ export type CaptureStats = {
    */
   driftPpm: number | null;
   /**
-   * Uncertainty of driftPpm, in ppm: the fit's standard error, widened by any
-   * disagreement with driftEndpointPpm beyond what start/stop latency explains.
+   * Uncertainty of driftPpm, in ppm: the fit's standard error combined with
+   * its full disagreement with driftEndpointPpm.
    */
   driftStdErrPpm: number | null;
   /** Recorder chunks the drift fit used. */
@@ -47,10 +47,6 @@ export type StoredCaptureStats = {
   recorderUserAgent: string | null;
 };
 
-// How far total media and total capture time may differ through recorder
-// start-up and stop latency alone.
-const ENDPOINT_TOLERANCE_MS = 150;
-
 /**
  * Watches one recorder: stamps each chunk's arrival on the monotonic clock and
  * reads how much media time the recorder had encoded by then.
@@ -58,7 +54,7 @@ const ENDPOINT_TOLERANCE_MS = 150;
  * Arrival times alone cannot tell a slow media clock from chunks that are
  * delivered ever later. The total media captured by stop can: it does not
  * depend on when chunks arrived. The fit is therefore cross-checked against
- * that total, and its uncertainty widened when the two disagree.
+ * that total, and their disagreement counts in full towards its uncertainty.
  *
  * Nothing here can fail a recording. Chunks are read on a private promise
  * chain, and any error only costs the drift figure.
@@ -132,12 +128,14 @@ export class CaptureMeter {
       const capturedMediaMs = this.latestMediaMs - this.mediaStartMs;
       driftEndpointPpm = ((capturedMediaMs - captureWallMs) / captureWallMs) * 1e6;
       if (drift.driftPpm !== null && driftStdErrPpm !== null) {
-        const tolerancePpm = (ENDPOINT_TOLERANCE_MS / captureWallMs) * 1e6;
-        const disagreementPpm = Math.max(
-          0,
-          Math.abs(drift.driftPpm - driftEndpointPpm) - tolerancePpm,
+        // The whole disagreement counts. Start/stop latency can explain a
+        // gap between the two figures, but it cannot say which of them is
+        // right — so on a short take, where that latency is a large share of
+        // the capture, neither can be acted on.
+        driftStdErrPpm = Math.hypot(
+          driftStdErrPpm,
+          drift.driftPpm - driftEndpointPpm,
         );
-        driftStdErrPpm = Math.hypot(driftStdErrPpm, disagreementPpm);
       }
     }
 

@@ -112,7 +112,7 @@ model TrackSegment {
   // Drift of the encoded media timeline against performance.now(), in parts
   // per million, fitted over the recorder's chunks. Negative = the recording
   // runs short of real time. driftStdErrPpm is its uncertainty: the fit's
-  // standard error, widened by disagreement with driftEndpointPpm.
+  // standard error combined with its full disagreement with driftEndpointPpm.
   // driftSampleCount / driftSpanMs say how many chunks over how much capture
   // time the fit used. driftEndpointPpm is the independent cross-check: total
   // media captured against total capture time.

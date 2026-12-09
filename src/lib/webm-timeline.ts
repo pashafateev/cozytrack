@@ -367,10 +367,11 @@ export function measureWebmTimeline(file: Uint8Array): WebmTimeline {
 /**
  * Measures the timeline from the first and last bytes of a file, so a long
  * recording does not have to be read in full. The tail is searched for a
- * Cluster start from which the rest of the file parses cleanly to its last
- * byte. Returns null when that is not possible (no cluster starts inside the
- * tail, or the file does not end on an element boundary); read the whole file
- * with measureWebmTimeline then.
+ * Cluster starts from which the rest of the file parses cleanly to its last
+ * byte, and needs two that agree. Returns null when that is not possible
+ * (fewer than two cluster starts inside the tail, a disagreement, or a file
+ * that does not end on an element boundary); read the whole file in order
+ * then.
  *
  * The four Cluster ID bytes can occur many times in a crafted tail, each one
  * a candidate that may parse a long way before failing. Total parsing across
@@ -401,7 +402,13 @@ export function measureWebmTimelineFromEnds(
     return null;
   }
 
+  // A candidate is a place where the Cluster ID bytes occur and the rest of
+  // the file parses from without leftovers. That alone is not proof of a real
+  // cluster start: the same bytes can sit inside a packet and still happen to
+  // parse through to the end, carrying a made-up timestamp. So two separate
+  // candidates must agree on where the media ends before either is believed.
   let budget = tail.length * TAIL_PARSE_BUDGET_FACTOR;
+  let first: WebmTimeline | null = null;
   for (let i = 0; i + CLUSTER_ID_BYTES.length <= tail.length && budget > 0; i += 1) {
     if (
       tail[i] !== CLUSTER_ID_BYTES[0] ||
@@ -426,9 +433,12 @@ export function measureWebmTimelineFromEnds(
       cost.copiedBytes += tailReader.copiedBytes;
     }
     const end = tailReader.snapshot();
-    // The four ID bytes can also occur by chance inside audio data; a real
-    // cluster start is one the rest of the file parses from without leftovers.
     if (!tailReader.atElementBoundary || end.mediaEndMs === null) continue;
+    if (first === null) {
+      first = end;
+      continue;
+    }
+    if (end.mediaEndMs !== first.mediaEndMs) return null;
     return {
       ...start,
       mediaEndMs: Math.max(end.mediaEndMs, start.mediaEndMs ?? 0),
