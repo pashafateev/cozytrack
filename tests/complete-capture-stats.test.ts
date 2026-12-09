@@ -219,7 +219,8 @@ describe("POST /api/upload/complete capture stats", () => {
   it("keeps the recorder's figures when recovery completes the segment during measurement", async () => {
     mocks.measureSegmentRecording.mockImplementation(async () => {
       // A newer segment's completion recovers this one meanwhile. Recovery
-      // knows neither the duration nor the capture stats.
+      // knows neither the duration nor the capture stats, and it may rebuild
+      // the stored file from chunk parts.
       mocks.segment = { ...mocks.segment, status: "complete", completedAt: new Date(0) };
       return { encodedMediaDurationMs: 2459, encoderFamily: "chrome" };
     });
@@ -235,9 +236,11 @@ describe("POST /api/upload/complete capture stats", () => {
       completedAt: new Date(0),
       durationMs: 2500,
       captureWallDurationMs: 2480,
-      encodedMediaDurationMs: 2459,
-      encoderFamily: "chrome",
     });
+    // The file was measured before recovery ran, and recovery may have
+    // replaced it: that measurement no longer describes the stored segment.
+    expect(mocks.segment).not.toHaveProperty("encodedMediaDurationMs");
+    expect(mocks.segment).not.toHaveProperty("encoderFamily");
   });
 
   it("does not erase stats a concurrent request saved without a duration", async () => {

@@ -176,6 +176,31 @@ describe("CaptureMeter", () => {
     expect(stats.driftStdErrPpm!).toBeLessThan(1);
   });
 
+  it("offers no cross-check, and so no confidence, when the stream ends inside a packet", async () => {
+    const chunks = fixtureChunks("chromium");
+    const mediaEnds = mediaEndAfterEachChunk(chunks);
+    const time = clock();
+    const meter = new CaptureMeter({ now: time.now });
+    meter.markStarted();
+    for (const [index, chunk] of chunks.slice(0, 3).entries()) {
+      time.set(10_000 + mediaEnds[index]!);
+      meter.observeChunk(new Blob([chunk as BlobPart]));
+    }
+    time.set(10_000 + mediaEnds[3]!);
+    meter.markStopRequested();
+    // The final chunk is cut off partway through its last block: the total
+    // media captured is not known, only a prefix of it.
+    const last = chunks[3]!;
+    meter.observeChunk(new Blob([last.slice(0, last.length - 50) as BlobPart]));
+    const stats = await meter.finish();
+
+    expect(stats.driftEndpointPpm).toBeNull();
+    expect(stats.driftPpm).not.toBeNull();
+    // A fit nothing could corroborate must not carry an error bar that
+    // invites acting on it.
+    expect(stats.driftStdErrPpm).toBeNull();
+  });
+
   it("leaves the chunk flushed after stop out of the fit", async () => {
     const chunks = fixtureChunks("chromium");
     const mediaEnds = mediaEndAfterEachChunk(chunks);
