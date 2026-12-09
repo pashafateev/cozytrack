@@ -1,0 +1,111 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import {
+  encoderFamily,
+  measureStoredWebm,
+  type ObjectRangeReader,
+} from "@/lib/recording-media";
+
+function fixtureBytes(name: string): Uint8Array {
+  return new Uint8Array(
+    readFileSync(path.resolve(__dirname, "fixtures/webm", `${name}.webm`)),
+  );
+}
+
+/** An object store holding one file, answering byte-range reads like S3. */
+function rangeReaderOver(file: Uint8Array) {
+  const reads: Array<[number, number]> = [];
+  const readRange: ObjectRangeReader = vi.fn(async (_key, start, end) => {
+    reads.push([start, end]);
+    return { bytes: file.slice(start, end + 1), totalSize: file.length };
+  });
+  return { readRange, reads };
+}
+
+describe("measureStoredWebm", () => {
+  it("measures a small recording from a single read", async () => {
+    const file = fixtureBytes("webkit");
+    const { readRange, reads } = rangeReaderOver(file);
+
+    const timeline = await measureStoredWebm("key", { readRange });
+
+    expect(timeline?.mediaEndMs).toBe(2503.5);
+    expect(timeline?.firstPacketPtsMs).toBe(0);
+    expect(timeline?.writingApp).toBe("WebKit");
+    expect(reads).toHaveLength(1);
+  });
+
+  it("measures a large recording from its head and tail only", async () => {
+    const file = fixtureBytes("chromium");
+    const { readRange, reads } = rangeReaderOver(file);
+
+    // Shrunk windows make the 7.8 kB fixture "large": the last cluster starts
+    // at byte 6889, inside a 1500-byte tail.
+    const timeline = await measureStoredWebm("key", {
+      readRange,
+      headBytes: 600,
+      tailBytes: 1500,
+    });
+
+    expect(timeline?.mediaEndMs).toBe(2459);
+    expect(timeline?.writingApp).toBe("Chrome");
+    expect(reads).toEqual([
+      [0, 599],
+      [file.length - 1500, file.length - 1],
+    ]);
+  });
+
+  it("falls back to reading the whole file when the tail holds no cluster start", async () => {
+    const file = fixtureBytes("webkit");
+    const { readRange, reads } = rangeReaderOver(file);
+
+    // WebKit wrote this fixture as a single cluster starting at byte 146.
+    const timeline = await measureStoredWebm("key", {
+      readRange,
+      headBytes: 600,
+      tailBytes: 1500,
+    });
+
+    expect(timeline?.mediaEndMs).toBe(2503.5);
+    expect(timeline?.packetCount).toBe(1004);
+    expect(reads.at(-1)).toEqual([0, file.length - 1]);
+  });
+
+  it("returns null for a file with no audio packets", async () => {
+    const { readRange } = rangeReaderOver(new Uint8Array([5, 6, 7]));
+
+    expect(await measureStoredWebm("key", { readRange })).toBeNull();
+  });
+});
+
+describe("encoderFamily", () => {
+  it("prefers the app the file itself names", () => {
+    expect(encoderFamily({ writingApp: "WebKit", muxingApp: "WebKit" }, null)).toBe("webkit");
+    expect(encoderFamily({ writingApp: "Chrome", muxingApp: "Chrome" }, null)).toBe("chrome");
+    expect(
+      encoderFamily(
+        { writingApp: "WebKit", muxingApp: null },
+        "Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Chrome/140.0 Safari/537.36",
+      ),
+    ).toBe("webkit");
+    expect(encoderFamily({ writingApp: "Lavf61.7.100", muxingApp: null }, null)).toBe("ffmpeg");
+  });
+
+  it("falls back to the recorder user agent", () => {
+    const none = { writingApp: null, muxingApp: null };
+    expect(
+      encoderFamily(none, "Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Version/26.0 Safari/605.1.15"),
+    ).toBe("webkit");
+    expect(
+      encoderFamily(none, "Mozilla/5.0 (X11; Linux) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36"),
+    ).toBe("chrome");
+    expect(encoderFamily(none, "Mozilla/5.0 (X11; Linux; rv:140.0) Gecko/20100101 Firefox/140.0")).toBe("firefox");
+    // Every iOS browser records through WebKit, whatever it calls itself.
+    expect(
+      encoderFamily(none, "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0) AppleWebKit/605.1.15 CriOS/140.0 Mobile Safari/604.1"),
+    ).toBe("webkit");
+    expect(encoderFamily(none, null)).toBeNull();
+    expect(encoderFamily(none, "curl/8.0")).toBeNull();
+  });
+});

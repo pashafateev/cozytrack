@@ -1,0 +1,174 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+// Contract: /api/upload/complete persists the recorder's capture stats and the
+// server-measured media duration on the completed TrackSegment (issue #142).
+
+type Row = Record<string, unknown>;
+
+const mocks = vi.hoisted(() => ({
+  track: null as Row | null,
+  segment: null as Row | null,
+  measureSegmentRecording: vi.fn(),
+  materializeTrack: vi.fn(),
+}));
+
+vi.mock("@/lib/db", () => ({
+  db: {
+    track: {
+      findUnique: vi.fn(async () => (mocks.track ? { ...mocks.track } : null)),
+      updateMany: vi.fn(async () => ({ count: 1 })),
+    },
+    trackSegment: {
+      findUnique: vi.fn(async () => (mocks.segment ? { ...mocks.segment } : null)),
+      findMany: vi.fn(async () => (mocks.segment ? [{ ...mocks.segment }] : [])),
+      update: vi.fn(async ({ data }: { data: Row }) => {
+        mocks.segment = { ...mocks.segment, ...data };
+        return { ...mocks.segment };
+      }),
+    },
+    recordingTake: { findUnique: vi.fn(async () => null) },
+  },
+}));
+
+vi.mock("@/lib/auth", () => ({
+  resolvePrincipal: vi.fn(async () => ({ kind: "host" })),
+  verifyRecordingUploadToken: vi.fn(async () => null),
+}));
+
+vi.mock("@/lib/s3", () => ({
+  deleteTrackSegmentChunks: vi.fn(async () => undefined),
+}));
+
+vi.mock("@/lib/track-materialization", () => ({
+  materializeTrack: mocks.materializeTrack,
+}));
+
+vi.mock("@/lib/recovery", () => ({
+  recoverInterruptedTrackSegments: vi.fn(async () => ({ partial: false })),
+}));
+
+vi.mock("@/lib/recording-media", () => ({
+  measureSegmentRecording: mocks.measureSegmentRecording,
+}));
+
+import { NextRequest } from "next/server";
+import { POST as completeUpload } from "@/app/api/upload/complete/route";
+
+const SAFARI_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
+function complete(body: Row) {
+  return completeUpload(
+    new NextRequest("http://localhost/api/upload/complete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: "s1", trackId: "t1", segmentId: "t1", ...body }),
+    }),
+  );
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  mocks.track = { id: "t1", sessionId: "s1", takeId: null, status: "recording" };
+  mocks.segment = { id: "t1", trackId: "t1", segmentIndex: 0, status: "recording" };
+  mocks.materializeTrack.mockResolvedValue({ status: "complete" });
+  mocks.measureSegmentRecording.mockResolvedValue({
+    encodedMediaDurationMs: 4_617_578,
+    encoderFamily: "webkit",
+  });
+});
+
+describe("POST /api/upload/complete capture stats", () => {
+  it("persists the recorder's capture stats and the server-measured media on the segment", async () => {
+    const res = await complete({
+      durationMs: 4_620_050,
+      captureStats: {
+        captureWallDurationMs: 4_620_000,
+        driftPpm: -524.2,
+        driftStdErrPpm: 1.3,
+        driftSampleCount: 923,
+        driftSpanMs: 4_610_000,
+        recorderUserAgent: SAFARI_UA,
+      },
+    });
+
+    expect(res.status).toBe(200);
+    expect(mocks.segment).toMatchObject({
+      status: "complete",
+      durationMs: 4_620_050,
+      captureWallDurationMs: 4_620_000,
+      driftPpm: -524.2,
+      driftStdErrPpm: 1.3,
+      driftSampleCount: 923,
+      driftSpanMs: 4_610_000,
+      recorderUserAgent: SAFARI_UA,
+      encodedMediaDurationMs: 4_617_578,
+      encoderFamily: "webkit",
+    });
+    expect(mocks.measureSegmentRecording).toHaveBeenCalledWith("s1", "t1", "t1", SAFARI_UA);
+  });
+
+  it("never takes the media duration from the client", async () => {
+    await complete({
+      durationMs: 1000,
+      captureStats: { captureWallDurationMs: 1000, encodedMediaDurationMs: 999_999, encoderFamily: "nope" },
+    });
+
+    expect(mocks.segment).toMatchObject({
+      encodedMediaDurationMs: 4_617_578,
+      encoderFamily: "webkit",
+    });
+  });
+
+  it("measures the stored file even when the client sent no capture stats", async () => {
+    const res = await complete({ durationMs: 2500 });
+
+    expect(res.status).toBe(200);
+    expect(mocks.segment).toMatchObject({
+      status: "complete",
+      durationMs: 2500,
+      encodedMediaDurationMs: 4_617_578,
+      encoderFamily: "webkit",
+    });
+    expect(mocks.segment).not.toHaveProperty("driftPpm");
+    expect(mocks.measureSegmentRecording).toHaveBeenCalledWith("s1", "t1", "t1", null);
+  });
+
+  it("stores malformed client figures as null without rejecting the completion", async () => {
+    const res = await complete({
+      durationMs: 2500,
+      captureStats: { captureWallDurationMs: "long", driftPpm: 9e9, driftSampleCount: -1 },
+    });
+
+    expect(res.status).toBe(200);
+    expect(mocks.segment).toMatchObject({
+      status: "complete",
+      captureWallDurationMs: null,
+      driftPpm: null,
+      driftSampleCount: null,
+    });
+  });
+
+  it("completes the segment when measuring the stored file fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.measureSegmentRecording.mockRejectedValue(new Error("storage unavailable"));
+
+    const res = await complete({ durationMs: 2500 });
+
+    expect(res.status).toBe(200);
+    expect(mocks.segment).toMatchObject({ status: "complete", durationMs: 2500 });
+    expect(mocks.materializeTrack).toHaveBeenCalledWith("t1");
+  });
+
+  it("does not re-measure a segment that was already complete", async () => {
+    mocks.segment = { ...mocks.segment, status: "complete", driftPpm: -520 };
+    mocks.track = { ...mocks.track, status: "complete" };
+
+    const res = await complete({ durationMs: 1, captureStats: { driftPpm: 77 } });
+
+    expect(res.status).toBe(200);
+    expect(mocks.segment).toMatchObject({ driftPpm: -520 });
+    expect(mocks.measureSegmentRecording).not.toHaveBeenCalled();
+  });
+});
