@@ -125,9 +125,15 @@ jobs:
         run: npm run test:browser
 
   recorder-browser:
-    name: Recorder browser check
-    # Same Playwright/Ubuntu constraint as the smoke job above.
-    runs-on: ubuntu-24.04
+    name: Recorder browser check (${{ matrix.os }})
+    # Ubuntu is pinned for the same Playwright constraint as the smoke job
+    # above. Playwright's Linux WebKit cannot record WebM, so the WebKit run
+    # skips there; macOS is what exercises the Safari engine.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
 
     steps:
       - name: Check out repository
