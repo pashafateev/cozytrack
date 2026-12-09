@@ -24,8 +24,14 @@ vi.mock("@/lib/db", () => ({
       update: vi.fn(async ({ where, data }: { where: Row; data: Row }) => {
         // Mirror Prisma: a filter beside the id that no longer matches means
         // "record to update not found".
-        const excluded = (where.status as { notIn?: string[] } | undefined)?.notIn;
-        if (excluded?.includes(mocks.segment?.status as string)) {
+        const status = where.status as string | { notIn?: string[] } | undefined;
+        const mismatch =
+          typeof status === "string"
+            ? mocks.segment?.status !== status
+            : (status?.notIn?.includes(mocks.segment?.status as string) ?? false);
+        const durationMismatch =
+          "durationMs" in where && (mocks.segment?.durationMs ?? null) !== where.durationMs;
+        if (mismatch || durationMismatch) {
           throw Object.assign(new Error("Record to update not found"), { code: "P2025" });
         }
         mocks.segment = { ...mocks.segment, ...data };
@@ -205,6 +211,30 @@ describe("POST /api/upload/complete capture stats", () => {
     expect(mocks.segment).toMatchObject({ status: "failed" });
     expect(mocks.segment).not.toHaveProperty("encodedMediaDurationMs");
     expect(mocks.materializeTrack).not.toHaveBeenCalled();
+  });
+
+  it("keeps the recorder's figures when recovery completes the segment during measurement", async () => {
+    mocks.measureSegmentRecording.mockImplementation(async () => {
+      // A newer segment's completion recovers this one meanwhile. Recovery
+      // knows neither the duration nor the capture stats.
+      mocks.segment = { ...mocks.segment, status: "complete", completedAt: new Date(0) };
+      return { encodedMediaDurationMs: 2459, encoderFamily: "chrome" };
+    });
+
+    const res = await complete({
+      durationMs: 2500,
+      captureStats: { captureWallDurationMs: 2480, driftSampleCount: 0 },
+    });
+
+    expect(res.status).toBe(200);
+    expect(mocks.segment).toMatchObject({
+      status: "complete",
+      completedAt: new Date(0),
+      durationMs: 2500,
+      captureWallDurationMs: 2480,
+      encodedMediaDurationMs: 2459,
+      encoderFamily: "chrome",
+    });
   });
 
   it("carries on when a concurrent request completed the segment during measurement", async () => {

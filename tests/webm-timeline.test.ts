@@ -184,6 +184,48 @@ describe("sized containers", () => {
   });
 });
 
+describe("malformed container boundaries", () => {
+  it("rejects a block that runs past the end its cluster declared", () => {
+    // The cluster declares 15 bytes: its timestamp, one whole block, and only
+    // the first 5 bytes of a second block that actually runs 7. The file ends
+    // on a byte boundary all the same.
+    const payload = [...TIMESTAMP_ZERO, ...block(0), ...block(20)];
+    const reader = new WebmTimelineReader();
+    reader.push(
+      new Uint8Array([
+        ...EBML_HEADER,
+        ...SEGMENT_UNKNOWN,
+        ...CLUSTER_ID,
+        0x80 | (payload.length - 2),
+        ...payload,
+      ]),
+    );
+
+    expect(reader.invalid).toBe(true);
+    expect(reader.atElementBoundary).toBe(false);
+  });
+
+  it("accepts a sized cluster followed by a sibling in an unknown-size segment", () => {
+    const first = [...TIMESTAMP_ZERO, ...block(0)];
+    const reader = new WebmTimelineReader();
+    reader.push(
+      new Uint8Array([
+        ...EBML_HEADER,
+        ...SEGMENT_UNKNOWN,
+        ...CLUSTER_ID,
+        0x80 | first.length,
+        ...first,
+        ...CLUSTER_UNKNOWN,
+        ...TIMESTAMP_ZERO,
+        ...block(20),
+      ]),
+    );
+
+    expect(reader.atElementBoundary).toBe(true);
+    expect(reader.snapshot().packetCount).toBe(2);
+  });
+});
+
 describe("tail search cost", () => {
   it("stops after a bounded amount of parsing when many cluster candidates fail late", () => {
     const head = new Uint8Array([
