@@ -7,5 +7,6 @@ ADD COLUMN "driftPpm" DOUBLE PRECISION,
 ADD COLUMN "driftStdErrPpm" DOUBLE PRECISION,
 ADD COLUMN "driftSampleCount" INTEGER,
 ADD COLUMN "driftSpanMs" INTEGER,
+ADD COLUMN "driftEndpointPpm" DOUBLE PRECISION,
 ADD COLUMN "recorderUserAgent" TEXT,
 ADD COLUMN "encoderFamily" TEXT;

@@ -277,14 +277,17 @@ track also carries `segmentCount` and `segments`, one entry per recorder run
 | `captureWallDurationMs` | browser | `performance.now()` time from recorder start to stop request. |
 | `encodedMediaDurationMs` | server | Media duration measured from the stored file: last packet pts + duration, minus first packet pts. |
 | `driftPpm` | browser | Drift of the encoded media timeline against `performance.now()`, in parts per million. Negative means the recording runs short of real time. |
-| `driftStdErrPpm` | browser | Standard error of `driftPpm`: the confidence figure. Large on short takes. |
+| `driftStdErrPpm` | browser | Uncertainty of `driftPpm`: the fit's standard error, widened when the fit disagrees with `driftEndpointPpm`. Large on short takes. |
 | `driftSampleCount`, `driftSpanMs` | browser | Recorder chunks used in the drift fit, and the capture time they span. |
+| `driftEndpointPpm` | browser | Independent cross-check: total media captured against total capture time, in ppm. Coarse on short takes, but unaffected by late chunk delivery, which can masquerade as drift in the fit. |
 | `recorderUserAgent` | browser | User agent of the recording browser. |
 | `encoderFamily` | server | `chrome`, `webkit`, `firefox` or `ffmpeg`, from the file's muxer tag, else the user agent. |
 
 Cozytrack only measures; it never resamples or edits source media. To correct
 a drifting track downstream, stretch it by `1 / (1 + driftPpm / 1e6)`, and
-only when `driftPpm` is large against `driftStdErrPpm`. Any field can be
+only when `driftPpm` is large against `driftStdErrPpm`. For a further check
+that does not rely on the browser's drift figures at all, compare
+`encodedMediaDurationMs` with `captureWallDurationMs`. Any field can be
 `null`: older recordings, segments completed by server-side recovery, and
 takes shorter than three recorder chunks have no drift figure. Browser-sourced
 values are client reports, validated for shape and range but not otherwise

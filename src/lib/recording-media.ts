@@ -10,7 +10,6 @@ import {
 } from "@/lib/s3";
 import {
   WebmTimelineReader,
-  measureWebmTimeline,
   measureWebmTimelineFromEnds,
   type WebmTimeline,
 } from "@/lib/webm-timeline";
@@ -47,11 +46,15 @@ const SCAN_CHUNK_BYTES = 8 * 1024 * 1024;
 // than hold up the completion request.
 const MAX_SCAN_BYTES = 256 * 1024 * 1024;
 
-function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a, 0);
-  out.set(b, a.length);
-  return out;
+/**
+ * Timeline of a file read in full, or null unless it parsed cleanly to its
+ * last byte. A truncated or damaged file still has a readable prefix, but the
+ * duration of that prefix is not the duration of the stored recording.
+ */
+function wholeFileTimeline(parts: Uint8Array[]): WebmTimeline | null {
+  const reader = new WebmTimelineReader();
+  for (const part of parts) reader.push(part);
+  return reader.atElementBoundary ? reader.snapshot() : null;
 }
 
 /**
@@ -60,7 +63,7 @@ function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
  * its own, the file is scanned in bounded reads; no read ever exceeds the
  * tail or scan chunk size. Every read after the first is pinned to the object
  * version the first one saw. Returns null when the file holds no audio
- * packets or is too large to scan.
+ * packets, does not parse cleanly to its last byte, or is too large to scan.
  */
 export async function measureStoredWebm(
   key: string,
@@ -78,10 +81,10 @@ export async function measureStoredWebm(
   let timeline: WebmTimeline | null = null;
 
   if (totalSize <= head.bytes.length) {
-    timeline = measureWebmTimeline(head.bytes);
+    timeline = wholeFileTimeline([head.bytes]);
   } else if (totalSize <= headBytes + tailBytes) {
     const rest = await readRange(key, head.bytes.length, totalSize - 1, version);
-    timeline = measureWebmTimeline(concat(head.bytes, rest.bytes));
+    timeline = wholeFileTimeline([head.bytes, rest.bytes]);
   } else {
     const tail = await readRange(
       key,
@@ -101,7 +104,7 @@ export async function measureStoredWebm(
         const end = Math.min(start + scanChunkBytes, totalSize) - 1;
         reader.push((await readRange(key, start, end, version)).bytes);
       }
-      timeline = reader.snapshot();
+      timeline = reader.atElementBoundary ? reader.snapshot() : null;
     }
   }
 

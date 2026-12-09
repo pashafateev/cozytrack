@@ -68,6 +68,7 @@ const INGEST_SEGMENT_SELECT = {
   driftStdErrPpm: true,
   driftSampleCount: true,
   driftSpanMs: true,
+  driftEndpointPpm: true,
   recorderUserAgent: true,
   encoderFamily: true,
 } as const;

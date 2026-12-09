@@ -111,13 +111,16 @@ model TrackSegment {
   captureWallDurationMs  Int?
   // Drift of the encoded media timeline against performance.now(), in parts
   // per million, fitted over the recorder's chunks. Negative = the recording
-  // runs short of real time. driftStdErrPpm is the fit's standard error (the
-  // confidence figure); driftSampleCount / driftSpanMs say how many chunks
-  // over how much capture time the fit used.
+  // runs short of real time. driftStdErrPpm is its uncertainty: the fit's
+  // standard error, widened by disagreement with driftEndpointPpm.
+  // driftSampleCount / driftSpanMs say how many chunks over how much capture
+  // time the fit used. driftEndpointPpm is the independent cross-check: total
+  // media captured against total capture time.
   driftPpm               Float?
   driftStdErrPpm         Float?
   driftSampleCount       Int?
   driftSpanMs            Int?
+  driftEndpointPpm       Float?
   recorderUserAgent      String?
   // Measured by the server from the stored segment file at /complete:
   // last packet pts + duration, minus the first packet pts.

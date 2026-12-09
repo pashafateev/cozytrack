@@ -13,14 +13,26 @@ export type CaptureStats = {
    * requested, in ms. Monotonic: unaffected by wall-clock adjustments.
    */
   captureWallDurationMs: number | null;
-  /** See DriftEstimate.driftPpm: negative means the recording runs short. */
+  /**
+   * Drift fitted over chunk arrivals. See DriftEstimate.driftPpm: negative
+   * means the recording runs short.
+   */
   driftPpm: number | null;
-  /** Standard error of driftPpm, in ppm. */
+  /**
+   * Uncertainty of driftPpm, in ppm: the fit's standard error, widened by any
+   * disagreement with driftEndpointPpm beyond what start/stop latency explains.
+   */
   driftStdErrPpm: number | null;
   /** Recorder chunks the drift fit used. */
   driftSampleCount: number;
   /** Capture time the drift fit spans, in ms. */
   driftSpanMs: number;
+  /**
+   * Independent cross-check: total media captured against total capture time,
+   * in ppm. Coarse on short takes, but blind to chunk-delivery latency, which
+   * the fit is not.
+   */
+  driftEndpointPpm: number | null;
   recorderUserAgent: string | null;
 };
 
@@ -31,12 +43,22 @@ export type StoredCaptureStats = {
   driftStdErrPpm: number | null;
   driftSampleCount: number | null;
   driftSpanMs: number | null;
+  driftEndpointPpm: number | null;
   recorderUserAgent: string | null;
 };
+
+// How far total media and total capture time may differ through recorder
+// start-up and stop latency alone.
+const ENDPOINT_TOLERANCE_MS = 150;
 
 /**
  * Watches one recorder: stamps each chunk's arrival on the monotonic clock and
  * reads how much media time the recorder had encoded by then.
+ *
+ * Arrival times alone cannot tell a slow media clock from chunks that are
+ * delivered ever later. The total media captured by stop can: it does not
+ * depend on when chunks arrived. The fit is therefore cross-checked against
+ * that total, and its uncertainty widened when the two disagree.
  *
  * Nothing here can fail a recording. Chunks are read on a private promise
  * chain, and any error only costs the drift figure.
@@ -50,7 +72,7 @@ export class CaptureMeter {
   private startedAt: number | null = null;
   private stopRequestedAt: number | null = null;
   private broken = false;
-  private lastObservedMediaMs: number | null = null;
+  private latestMediaMs: number | null = null;
 
   constructor(options: { now: () => number; userAgent?: string | null }) {
     this.now = options.now;
@@ -67,56 +89,94 @@ export class CaptureMeter {
     this.stopRequestedAt ??= this.now();
   }
 
+  /** Feed one recorder chunk, at the moment it is delivered. */
   observeChunk(chunk: Blob): void {
     if (this.broken) return;
-    // A chunk delivered after stop was requested is the recorder's final
-    // flush. It can arrive long after its audio was captured, so its arrival
-    // time is not an observation of the media clock. Every chunk is still
-    // read, timed or not, to keep the reader's position in the stream.
-    const wallMs =
-      this.startedAt !== null && this.stopRequestedAt === null
-        ? this.now() - this.startedAt
-        : null;
+    const wallMs = this.arrivalWallMs();
+    this.enqueue(async () => {
+      this.reader.push(new Uint8Array(await chunk.arrayBuffer()));
+      if (this.reader.invalid) {
+        this.broken = true;
+        return;
+      }
+      this.record(wallMs, this.reader.snapshot().mediaEndMs);
+    });
+  }
+
+  /**
+   * Feed the media time captured so far directly, at the moment it becomes
+   * known. observeChunk does this from the chunk's bytes.
+   */
+  observeMediaTime(mediaMs: number): void {
+    if (this.broken) return;
+    const wallMs = this.arrivalWallMs();
+    this.enqueue(async () => this.record(wallMs, mediaMs));
+  }
+
+  async finish(): Promise<CaptureStats> {
+    await this.queue;
+    const captureWallMs =
+      this.startedAt === null
+        ? null
+        : (this.stopRequestedAt ?? this.now()) - this.startedAt;
+    const drift = this.estimator.estimate();
+
+    let driftEndpointPpm: number | null = null;
+    let driftStdErrPpm = drift.driftStdErrPpm;
+    if (!this.broken && captureWallMs !== null && captureWallMs > 0 && this.latestMediaMs !== null) {
+      driftEndpointPpm = ((this.latestMediaMs - captureWallMs) / captureWallMs) * 1e6;
+      if (drift.driftPpm !== null && driftStdErrPpm !== null) {
+        const tolerancePpm = (ENDPOINT_TOLERANCE_MS / captureWallMs) * 1e6;
+        const disagreementPpm = Math.max(
+          0,
+          Math.abs(drift.driftPpm - driftEndpointPpm) - tolerancePpm,
+        );
+        driftStdErrPpm = Math.hypot(driftStdErrPpm, disagreementPpm);
+      }
+    }
+
+    return {
+      captureWallDurationMs: captureWallMs === null ? null : Math.round(captureWallMs),
+      driftPpm: this.broken ? null : drift.driftPpm,
+      driftStdErrPpm: this.broken ? null : driftStdErrPpm,
+      driftSampleCount: this.broken ? 0 : drift.sampleCount,
+      driftSpanMs: this.broken ? 0 : Math.round(drift.spanMs),
+      driftEndpointPpm,
+      recorderUserAgent: this.userAgent,
+    };
+  }
+
+  /**
+   * Arrival time usable as a drift observation, or null. A chunk delivered
+   * after stop was requested is the recorder's final flush: it can arrive
+   * long after its audio was captured, so its arrival time is not an
+   * observation of the media clock. Its media time still counts.
+   */
+  private arrivalWallMs(): number | null {
+    return this.startedAt !== null && this.stopRequestedAt === null
+      ? this.now() - this.startedAt
+      : null;
+  }
+
+  private enqueue(step: () => Promise<void>): void {
     this.queue = this.queue
       .then(async () => {
-        if (this.broken) return;
-        this.reader.push(new Uint8Array(await chunk.arrayBuffer()));
-        if (this.reader.invalid) {
-          this.broken = true;
-          return;
-        }
-        const mediaMs = this.reader.snapshot().mediaEndMs;
-        // Only a chunk that completed at least one new packet moved the media
-        // clock. One that carried metadata or part of a block leaves the old
-        // media time standing; pairing that with a new arrival time would be
-        // a false observation.
-        const advanced =
-          mediaMs !== null &&
-          (this.lastObservedMediaMs === null || mediaMs > this.lastObservedMediaMs);
-        if (!advanced) return;
-        this.lastObservedMediaMs = mediaMs;
-        if (wallMs !== null) this.estimator.add(wallMs, mediaMs);
+        if (!this.broken) await step();
       })
       .catch(() => {
         this.broken = true;
       });
   }
 
-  async finish(): Promise<CaptureStats> {
-    await this.queue;
-    const captureWallDurationMs =
-      this.startedAt === null
-        ? null
-        : Math.round((this.stopRequestedAt ?? this.now()) - this.startedAt);
-    const drift = this.estimator.estimate();
-    return {
-      captureWallDurationMs,
-      driftPpm: this.broken ? null : drift.driftPpm,
-      driftStdErrPpm: this.broken ? null : drift.driftStdErrPpm,
-      driftSampleCount: this.broken ? 0 : drift.sampleCount,
-      driftSpanMs: this.broken ? 0 : Math.round(drift.spanMs),
-      recorderUserAgent: this.userAgent,
-    };
+  private record(wallMs: number | null, mediaMs: number | null): void {
+    // Only a chunk that completed at least one new packet moved the media
+    // clock. One that carried metadata or part of a block leaves the old
+    // media time standing; pairing that with a new arrival time would be a
+    // false observation.
+    if (mediaMs === null || !Number.isFinite(mediaMs)) return;
+    if (this.latestMediaMs !== null && mediaMs <= this.latestMediaMs) return;
+    this.latestMediaMs = mediaMs;
+    if (wallMs !== null) this.estimator.add(wallMs, mediaMs);
   }
 }
 
@@ -156,9 +216,19 @@ export function sanitizeCaptureStats(input: unknown): StoredCaptureStats | null 
     driftStdErrPpm = null;
   }
 
+  let driftEndpointPpm = finiteNumber(report.driftEndpointPpm);
+  if (driftEndpointPpm !== null && Math.abs(driftEndpointPpm) > MAX_DRIFT_PPM) {
+    driftEndpointPpm = null;
+  }
+
+  // Control characters have no place in a user agent, and PostgreSQL rejects
+  // NUL in text outright — which would fail the whole completion.
   const userAgent =
     typeof report.recorderUserAgent === "string"
-      ? report.recorderUserAgent.trim().slice(0, MAX_USER_AGENT_LENGTH)
+      ? report.recorderUserAgent
+          .replace(/[\u0000-\u001f\u007f]/g, "")
+          .trim()
+          .slice(0, MAX_USER_AGENT_LENGTH)
       : "";
 
   return {
@@ -167,6 +237,7 @@ export function sanitizeCaptureStats(input: unknown): StoredCaptureStats | null 
     driftStdErrPpm,
     driftSampleCount: boundedInt(report.driftSampleCount, MAX_SAMPLE_COUNT, false),
     driftSpanMs: boundedInt(report.driftSpanMs, MAX_CAPTURE_MS, true),
+    driftEndpointPpm,
     recorderUserAgent: userAgent.length > 0 ? userAgent : null,
   };
 }
