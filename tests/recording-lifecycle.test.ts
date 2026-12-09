@@ -114,6 +114,7 @@ function makeHarness(
     recovery: [] as (RecordingBackupManifest | null)[],
     errors: [] as (string | null)[],
     unavailable: [] as string[],
+    recorderEnded: [] as string[],
     timing: [] as Record<string, unknown>[],
   };
   let clock = 1_000;
@@ -280,6 +281,7 @@ function makeHarness(
       onRecoveryBackup: (m) => events.recovery.push(m),
       onBackupError: (message) => events.errors.push(message),
       onBackupUnavailable: (spec) => events.unavailable.push(spec.participantName),
+      onRecorderEnded: (spec) => events.recorderEnded.push(spec.participantName),
       onTiming: (event) => events.timing.push(event),
     },
   });
@@ -1079,6 +1081,63 @@ describe("RecordingLifecycleController slot durations", () => {
     expect(completions).toEqual([
       { trackId: "track-host-local-ch-1", durationMs: 60_000 },
     ]);
+  });
+});
+
+describe("RecordingLifecycleController unexpected recorder end", () => {
+  it("reports at once when the only recorder ends while the take is active", async () => {
+    const h = makeHarness();
+    await h.controller.start([primarySpec()], START_OPTS);
+
+    h.recorders[0].emitEnded();
+
+    // Before any Stop: the studio must not keep showing a healthy recording.
+    expect(h.events.recorderEnded).toEqual(["Pasha"]);
+    expect(h.controller.recording).toBe(true);
+  });
+
+  it("reports only the channel that ended while its sibling keeps recording", async () => {
+    const h = makeHarness();
+    await h.controller.start([slotSpec(1), slotSpec(2)], START_OPTS);
+
+    h.recorders[1].emitEnded();
+    h.recorders[1].emitEnded();
+
+    expect(h.events.recorderEnded).toEqual(["Local Ch 2"]);
+    h.advance(5_000);
+    await h.controller.stop();
+    expect(h.uploadApi.completeUpload).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("RecordingLifecycleController late chunks from a failed stop", () => {
+  it("keeps a chunk that arrives after a timed-out stop out of the next take's tracker", async () => {
+    const h = makeHarness();
+    await h.controller.start([primarySpec()], START_OPTS);
+    h.advance(10_000);
+    // The recorder's stop event never arrives and stop() gives up.
+    h.recorders[0].stopError = new Error("MediaRecorder stop event did not arrive");
+    await h.controller.stop();
+
+    // The next take starts, resetting the shared upload tracker.
+    await h.controller.start([primarySpec()], START_OPTS);
+    h.tracker.onChunkRecorded.mockClear();
+    h.tracker.trackUpload.mockClear();
+    h.backupStore.saveChunk.mockClear();
+
+    // Now the old recorder finally delivers its last chunk.
+    h.recorders[0].emit(new Blob(["late-tail"]), 3);
+    await settle();
+
+    // It is kept for recovery, under the failed take's own segment...
+    expect(h.backupStore.saveChunk).toHaveBeenCalledTimes(1);
+    expect(h.backupStore.saveChunk.mock.calls[0][0]).toMatchObject({
+      segmentId: "segment-primary",
+      chunkIndex: 3,
+    });
+    // ...but it is not counted or uploaded as part of the new take.
+    expect(h.tracker.onChunkRecorded).not.toHaveBeenCalled();
+    expect(h.tracker.trackUpload).not.toHaveBeenCalled();
   });
 });
 
