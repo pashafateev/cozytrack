@@ -17,16 +17,15 @@ export async function POST(req: NextRequest) {
 
 /**
  * Measures the encoded media duration from the stored segment file — never
- * from the client — before materialization can replace that file. Purely
- * observational: a failure here leaves the fields null and must not affect
- * the completion.
+ * from the client. Purely observational: a failure here leaves the fields
+ * unset and must not affect the completion.
  */
-async function recordMeasuredMedia(
+async function measureMedia(
   sessionId: string,
   trackId: string,
   segmentId: string,
   recorderUserAgent: string | null,
-): Promise<void> {
+): Promise<{ encodedMediaDurationMs?: number | null; encoderFamily?: string | null }> {
   try {
     const measured = await measureSegmentRecording(
       sessionId,
@@ -38,20 +37,15 @@ async function recordMeasuredMedia(
       measured.encodedMediaDurationMs === null &&
       measured.encoderFamily === null
     ) {
-      return;
+      return {};
     }
-    await db.trackSegment.update({
-      where: { id: segmentId },
-      data: {
-        encodedMediaDurationMs: measured.encodedMediaDurationMs,
-        encoderFamily: measured.encoderFamily,
-      },
-    });
+    return measured;
   } catch (error) {
     console.error(
       `[complete] segment=${segmentId} media measurement failed:`,
       error,
     );
+    return {};
   }
 }
 
@@ -125,6 +119,15 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       // Recorder-side measurements (issue #142). Absent on recovery
       // completions, which did not record the segment themselves.
       const captureStats = sanitizeCaptureStats(body?.captureStats);
+      // Measured before the segment is published as complete: from then on a
+      // concurrent completion may materialize the logical track over the
+      // default segment's key.
+      const measured = await measureMedia(
+        sessionId,
+        trackId,
+        segmentId,
+        captureStats?.recorderUserAgent ?? null,
+      );
       await db.trackSegment.update({
         where: { id: segmentId },
         data: {
@@ -132,14 +135,9 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
           durationMs: durationMs ?? null,
           completedAt: new Date(),
           ...(captureStats ?? {}),
+          ...measured,
         },
       });
-      await recordMeasuredMedia(
-        sessionId,
-        trackId,
-        segmentId,
-        captureStats?.recorderUserAgent ?? null,
-      );
     }
 
     const segments = await db.trackSegment.findMany({

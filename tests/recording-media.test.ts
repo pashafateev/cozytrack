@@ -56,23 +56,9 @@ describe("measureStoredWebm", () => {
     ]);
   });
 
-  it("falls back to reading the whole file when the tail holds no cluster start", async () => {
-    const file = fixtureBytes("webkit");
-    const { readRange, reads } = rangeReaderOver(file);
-
-    // WebKit wrote this fixture as a single cluster starting at byte 146.
-    const timeline = await measureStoredWebm("key", {
-      readRange,
-      headBytes: 600,
-      tailBytes: 1500,
-    });
-
-    expect(timeline?.mediaEndMs).toBe(2503.5);
-    expect(timeline?.packetCount).toBe(1004);
-    expect(reads.at(-1)).toEqual([0, file.length - 1]);
-  });
-
   it("scans a large file with an unparseable tail in bounded reads, never whole", async () => {
+    // WebKit wrote this fixture as a single cluster starting at byte 146, so
+    // a 1500-byte tail holds no cluster start to parse from.
     const file = fixtureBytes("webkit");
     const { readRange, reads } = rangeReaderOver(file);
 

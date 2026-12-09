@@ -9,6 +9,7 @@ import {
   trackSegmentSourceRecordingKey,
 } from "@/lib/s3";
 import {
+  WebmTimelineReader,
   measureWebmTimeline,
   measureWebmTimelineFromEnds,
   type WebmTimeline,
@@ -18,12 +19,15 @@ export type ObjectRangeReader = (
   key: string,
   start: number,
   end: number,
-) => Promise<{ bytes: Uint8Array; totalSize: number | null }>;
+  ifMatch?: string,
+) => Promise<{ bytes: Uint8Array; totalSize: number | null; etag?: string }>;
 
 export type MeasureStoredWebmDeps = {
   readRange?: ObjectRangeReader;
   headBytes?: number;
   tailBytes?: number;
+  scanChunkBytes?: number;
+  maxScanBytes?: number;
 };
 
 export type MeasuredRecording = {
@@ -36,8 +40,12 @@ export type MeasuredRecording = {
 // tail holds a cluster start for any speech-bitrate recording.
 const HEAD_BYTES = 64 * 1024;
 const TAIL_BYTES = 4 * 1024 * 1024;
-// Above this, the whole-file fallback is skipped rather than risked in memory.
-const MAX_FULL_READ_BYTES = 1024 * 1024 * 1024;
+// When the tail cannot be parsed on its own the file is scanned front to back
+// in reads of this size, so memory stays bounded whatever the file holds.
+const SCAN_CHUNK_BYTES = 8 * 1024 * 1024;
+// Files above this are not scanned at all: the measurement is skipped rather
+// than hold up the completion request.
+const MAX_SCAN_BYTES = 256 * 1024 * 1024;
 
 function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
   const out = new Uint8Array(a.length + b.length);
@@ -48,9 +56,11 @@ function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
 
 /**
  * Measures the packet timeline of a stored WebM file. Long recordings are
- * measured from their first and last bytes; the whole file is read only when
- * it is small or its tail cannot be parsed on its own. Returns null when the
- * file holds no audio packets.
+ * measured from their first and last bytes. If the tail cannot be parsed on
+ * its own, the file is scanned in bounded reads; no read ever exceeds the
+ * tail or scan chunk size. Every read after the first is pinned to the object
+ * version the first one saw. Returns null when the file holds no audio
+ * packets or is too large to scan.
  */
 export async function measureStoredWebm(
   key: string,
@@ -59,22 +69,39 @@ export async function measureStoredWebm(
   const readRange = deps.readRange ?? getObjectRange;
   const headBytes = deps.headBytes ?? HEAD_BYTES;
   const tailBytes = deps.tailBytes ?? TAIL_BYTES;
+  const scanChunkBytes = deps.scanChunkBytes ?? SCAN_CHUNK_BYTES;
+  const maxScanBytes = deps.maxScanBytes ?? MAX_SCAN_BYTES;
 
   const head = await readRange(key, 0, headBytes - 1);
   const totalSize = head.totalSize ?? head.bytes.length;
+  const version = head.etag;
   let timeline: WebmTimeline | null = null;
 
   if (totalSize <= head.bytes.length) {
     timeline = measureWebmTimeline(head.bytes);
   } else if (totalSize <= headBytes + tailBytes) {
-    const rest = await readRange(key, head.bytes.length, totalSize - 1);
+    const rest = await readRange(key, head.bytes.length, totalSize - 1, version);
     timeline = measureWebmTimeline(concat(head.bytes, rest.bytes));
   } else {
-    const tail = await readRange(key, totalSize - tailBytes, totalSize - 1);
+    const tail = await readRange(
+      key,
+      totalSize - tailBytes,
+      totalSize - 1,
+      version,
+    );
     timeline = measureWebmTimelineFromEnds(head.bytes, tail.bytes);
-    if (!timeline && totalSize <= MAX_FULL_READ_BYTES) {
-      const whole = await readRange(key, 0, totalSize - 1);
-      timeline = measureWebmTimeline(whole.bytes);
+    if (!timeline && totalSize <= maxScanBytes) {
+      const reader = new WebmTimelineReader();
+      reader.push(head.bytes);
+      for (
+        let start = head.bytes.length;
+        start < totalSize && !reader.invalid;
+        start += scanChunkBytes
+      ) {
+        const end = Math.min(start + scanChunkBytes, totalSize) - 1;
+        reader.push((await readRange(key, start, end, version)).bytes);
+      }
+      timeline = reader.snapshot();
     }
   }
 
@@ -104,13 +131,24 @@ export function encoderFamily(
   return null;
 }
 
+const NOT_MEASURED: MeasuredRecording = {
+  encodedMediaDurationMs: null,
+  encoderFamily: null,
+};
+
 /**
- * Measures one segment's stored recording. Prefers the preserved raw source:
- * for the default segment of a multi-segment track, the logical key can hold
- * the remuxed whole-track file instead.
+ * Measures one segment's stored recording.
  *
- * A missing or unreadable file yields nulls; other failures throw and the
- * caller decides (completion treats them as "not measured").
+ * The default segment uploads to the logical track key, which materialization
+ * later overwrites with the merged track after preserving the raw upload at a
+ * separate source key. A concurrent completion can do that while this runs,
+ * so the measurement is taken from the source key when it exists, each file's
+ * reads are pinned to one object version, and a measurement taken from the
+ * logical key is discarded and retaken from the source if the source has
+ * appeared in the meantime.
+ *
+ * A missing, empty or concurrently replaced file yields nulls; other failures
+ * throw and the caller decides (completion treats them as "not measured").
  */
 export async function measureSegmentRecording(
   sessionId: string,
@@ -119,23 +157,30 @@ export async function measureSegmentRecording(
   recorderUserAgent: string | null,
   deps: MeasureStoredWebmDeps = {},
 ): Promise<MeasuredRecording> {
-  const key = (await trackSegmentSourceRecordingExists(sessionId, trackId, segmentId))
-    ? trackSegmentSourceRecordingKey(sessionId, trackId, segmentId)
-    : trackSegmentRecordingKey(sessionId, trackId, segmentId);
+  const sourceKey = trackSegmentSourceRecordingKey(sessionId, trackId, segmentId);
+  const logicalKey = trackSegmentRecordingKey(sessionId, trackId, segmentId);
+  const sourceExists = () =>
+    trackSegmentSourceRecordingExists(sessionId, trackId, segmentId);
 
   let timeline: WebmTimeline | null;
   try {
-    timeline = await measureStoredWebm(key, deps);
+    if (await sourceExists()) {
+      timeline = await measureStoredWebm(sourceKey, deps);
+    } else {
+      timeline = await measureStoredWebm(logicalKey, deps);
+      if (await sourceExists()) {
+        timeline = await measureStoredWebm(sourceKey, deps);
+      }
+    }
   } catch (error) {
     const status = (error as { $metadata?: { httpStatusCode?: number } })
       ?.$metadata?.httpStatusCode;
-    // No artifact (a slot concluded without recording) or an empty one.
-    if (status === 404 || status === 416) {
-      return { encodedMediaDurationMs: null, encoderFamily: null };
-    }
+    // 404: no artifact (a slot concluded without recording). 416: an empty
+    // one. 412: the file was replaced between reads.
+    if (status === 404 || status === 416 || status === 412) return NOT_MEASURED;
     throw error;
   }
-  if (!timeline) return { encodedMediaDurationMs: null, encoderFamily: null };
+  if (!timeline) return NOT_MEASURED;
 
   const durationMs = timeline.mediaEndMs! - (timeline.firstPacketPtsMs ?? 0);
   return {

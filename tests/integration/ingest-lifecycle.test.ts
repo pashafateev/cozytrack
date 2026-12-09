@@ -504,6 +504,27 @@ describe("ingest lifecycle service integration", () => {
     expect(Buffer.from(stored).equals(Buffer.from(recording))).toBe(true);
   });
 
+  it("reads byte ranges pinned to one object version", async () => {
+    const sessionId = await createSession("Range read session");
+    const key = `sessions/${sessionId}/range-check.bin`;
+    await modules.s3.putObjectBytes(key, new Uint8Array([10, 11, 12, 13, 14, 15]));
+
+    const head = await modules.s3.getObjectRange(key, 0, 1);
+    expect(Array.from(head.bytes)).toEqual([10, 11]);
+    expect(head.totalSize).toBe(6);
+    expect(head.etag).toEqual(expect.any(String));
+
+    const tail = await modules.s3.getObjectRange(key, 4, 5, head.etag);
+    expect(Array.from(tail.bytes)).toEqual([14, 15]);
+
+    // The object is replaced: a read pinned to the old version must fail
+    // rather than return bytes of the new one.
+    await modules.s3.putObjectBytes(key, new Uint8Array([20, 21, 22, 23, 24, 25, 26]));
+    await expect(modules.s3.getObjectRange(key, 4, 5, head.etag)).rejects.toMatchObject({
+      $metadata: { httpStatusCode: 412 },
+    });
+  });
+
   it("reports unmeasured segments with null measurement fields", async () => {
     const sessionId = await createSession("Ingest unmeasured session");
     // Not parseable WebM and no recorder stats, like a pre-#142 client.

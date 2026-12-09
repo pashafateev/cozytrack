@@ -268,18 +268,21 @@ export async function getObjectBytes(key: string): Promise<Uint8Array> {
 
 /**
  * Reads an inclusive byte range of an object. `totalSize` is the size of the
- * whole object when the store reports it.
+ * whole object when the store reports it. Pass the `etag` of an earlier read
+ * as `ifMatch` to fail (HTTP 412) rather than read a replaced object.
  */
 export async function getObjectRange(
   key: string,
   start: number,
-  end: number
-): Promise<{ bytes: Uint8Array; totalSize: number | null }> {
+  end: number,
+  ifMatch?: string
+): Promise<{ bytes: Uint8Array; totalSize: number | null; etag?: string }> {
   const response = await s3.send(
     new GetObjectCommand({
       Bucket: bucket,
       Key: key,
       Range: `bytes=${start}-${end}`,
+      ...(ifMatch ? { IfMatch: ifMatch } : {}),
     })
   );
   const body = response.Body;
@@ -290,6 +293,7 @@ export async function getObjectRange(
   return {
     bytes: await body.transformToByteArray(),
     totalSize: total ? Number(total) : null,
+    etag: response.ETag,
   };
 }
 
