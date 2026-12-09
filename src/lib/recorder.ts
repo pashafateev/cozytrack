@@ -31,6 +31,8 @@ export class CozyRecorder {
   private recorder: MediaRecorder | null = null;
   private stream: MediaStream;
   private chunkCallbacks: ChunkCallback[] = [];
+  private endedCallbacks: Array<() => void> = [];
+  private stopRequested = false;
   private chunkIndex = 0;
   private allChunks: Blob[] = [];
   private mimeType: string;
@@ -50,6 +52,15 @@ export class CozyRecorder {
     this.chunkCallbacks.push(callback);
   }
 
+  /**
+   * Called when the recorder stops without stop() having been asked for —
+   * its input track ended, or it hit an error. Capture is over from then on,
+   * however much later stop() is called.
+   */
+  onEnded(callback: () => void): void {
+    this.endedCallbacks.push(callback);
+  }
+
   async start(timeSlice = 5000): Promise<void> {
     if (typeof MediaRecorder === "undefined") {
       throw new Error("This browser does not support MediaRecorder");
@@ -58,6 +69,7 @@ export class CozyRecorder {
     this.chunkIndex = 0;
     this.allChunks = [];
     this.stopEventFired = false;
+    this.stopRequested = false;
     this.recorderError = null;
 
     const recorder = this.createNativeRecorder();
@@ -89,6 +101,9 @@ export class CozyRecorder {
     });
     recorder.addEventListener("stop", () => {
       this.stopEventFired = true;
+      if (!this.stopRequested) {
+        for (const cb of this.endedCallbacks) cb();
+      }
       const waiters = this.stopWaiters;
       this.stopWaiters = [];
       for (const waiter of waiters) {
@@ -109,6 +124,7 @@ export class CozyRecorder {
         reject(new Error("Recorder not started"));
         return;
       }
+      this.stopRequested = true;
       // The recorder already ended (input track ended, recorder error, or an
       // earlier stop()): everything it will ever emit has been collected.
       if (this.stopEventFired) {

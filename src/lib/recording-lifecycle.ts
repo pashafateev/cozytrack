@@ -53,6 +53,8 @@ export interface RecorderLike {
   onChunk(callback: (chunk: Blob, index: number) => void): void;
   start(timeSliceMs?: number): Promise<void>;
   stop(): Promise<Blob>;
+  /** Optional: reports the recorder ending on its own, before stop(). */
+  onEnded?(callback: () => void): void;
 }
 
 export interface RecordingUploadApi {
@@ -215,6 +217,8 @@ type SlotState = {
   backupId: string | null;
   /** Stamped immediately before recorder.start(). */
   startedAtMs: number;
+  /** Stamped if the recorder ended on its own, before stop was requested. */
+  endedAtMs: number | null;
 };
 
 /** Tags a start failure with the pipeline stage that caused it. */
@@ -367,7 +371,8 @@ export class RecordingLifecycleController {
           return this.finalizeSlot(
             slot,
             stopResult.value,
-            stopRequestedAtMs - slot.startedAtMs,
+            // A recorder that ended early captured only up to that point.
+            (slot.endedAtMs ?? stopRequestedAtMs) - slot.startedAtMs,
           );
         }),
       );
@@ -455,8 +460,12 @@ export class RecordingLifecycleController {
       uploadToken,
       backupId,
       startedAtMs: 0,
+      endedAtMs: null,
     };
     recorder.onChunk((chunk, index) => this.handleChunk(slot, chunk, index));
+    recorder.onEnded?.(() => {
+      slot.endedAtMs ??= this.now();
+    });
 
     slot.startedAtMs = this.now();
     this.deps.callbacks?.onTiming?.({
@@ -535,7 +544,7 @@ export class RecordingLifecycleController {
           await this.finalizeSlot(
             slot,
             blob,
-            stopRequestedAtMs - slot.startedAtMs,
+            (slot.endedAtMs ?? stopRequestedAtMs) - slot.startedAtMs,
           );
         }
       }),
