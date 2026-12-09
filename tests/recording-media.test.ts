@@ -137,6 +137,60 @@ describe("measureStoredWebm", () => {
     expect(await measureStoredWebm("key", { readRange })).toBeNull();
   });
 
+  it("reports nothing when a sized segment has lost whole trailing clusters", async () => {
+    // A Segment declaring four 15-byte clusters, of which the file holds only
+    // three. The file is "large" for these windows, and its tail holds a
+    // whole cluster ending exactly at the last byte — which looks clean on
+    // its own. Only the Segment's declared end gives the truncation away.
+    const cluster = (timestampMs: number) => [
+      0x1f, 0x43, 0xb6, 0x75, 0x80 | 10,
+      0xe7, 0x81, timestampMs,
+      0xa3, 0x85, 0x81, 0x00, 0x00, 0x80, 0xf8,
+    ];
+    const clusters = [cluster(0), cluster(20), cluster(40), cluster(60)].flat();
+    const whole = new Uint8Array([
+      0x1a, 0x45, 0xdf, 0xa3, 0x80,
+      0x18, 0x53, 0x80, 0x67, 0x80 | clusters.length,
+      ...clusters,
+    ]);
+    const windows = { headBytes: 25, tailBytes: 15, scanChunkBytes: 16 };
+
+    const intact = await measureStoredWebm("key", {
+      readRange: rangeReaderOver(whole).readRange,
+      ...windows,
+    });
+    expect(intact?.mediaEndMs).toBe(60);
+
+    const truncated = await measureStoredWebm("key", {
+      readRange: rangeReaderOver(whole.subarray(0, whole.length - 15)).readRange,
+      ...windows,
+    });
+    expect(truncated).toBeNull();
+  });
+
+  it("stops reading once its time budget is cancelled", async () => {
+    const file = fixtureBytes("webkit");
+    const { readRange, reads } = rangeReaderOver(file);
+    const controller = new AbortController();
+    const cancelling: ObjectRangeReader = async (key, start, end, ifMatch) => {
+      const result = await readRange(key, start, end, ifMatch);
+      // The budget runs out while the scan is under way.
+      if (reads.length === 4) controller.abort();
+      return result;
+    };
+
+    await expect(
+      measureStoredWebm("key", {
+        readRange: cancelling,
+        headBytes: 600,
+        tailBytes: 1500,
+        scanChunkBytes: 2000,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow();
+    expect(reads).toHaveLength(4);
+  });
+
   it("reports nothing for a file whose tail is corrupt", async () => {
     const file = fixtureBytes("webkit").slice();
     file.fill(0, file.length - 200);

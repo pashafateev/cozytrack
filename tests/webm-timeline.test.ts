@@ -201,7 +201,7 @@ describe("tail search cost", () => {
     for (let i = 0; i < 2000; i += 1) tail.set(unit, i * unit.length);
 
     const cost = { parsedBytes: 0 };
-    expect(measureWebmTimelineFromEnds(head, tail, cost)).toBeNull();
+    expect(measureWebmTimelineFromEnds(head, tail, { cost })).toBeNull();
     expect(cost.parsedBytes).toBeGreaterThan(0);
     expect(cost.parsedBytes).toBeLessThanOrEqual(tail.length * 5);
   });

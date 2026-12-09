@@ -114,7 +114,9 @@ describe("POST /api/upload/complete capture stats", () => {
       encodedMediaDurationMs: 4_617_578,
       encoderFamily: "webkit",
     });
-    expect(mocks.measureSegmentRecording).toHaveBeenCalledWith("s1", "t1", "t1", SAFARI_UA);
+    expect(mocks.measureSegmentRecording).toHaveBeenCalledWith(
+      "s1", "t1", "t1", SAFARI_UA, { signal: expect.any(AbortSignal) },
+    );
   });
 
   it("measures the stored file before the segment is published as complete", async () => {
@@ -159,7 +161,9 @@ describe("POST /api/upload/complete capture stats", () => {
       encoderFamily: "webkit",
     });
     expect(mocks.segment).not.toHaveProperty("driftPpm");
-    expect(mocks.measureSegmentRecording).toHaveBeenCalledWith("s1", "t1", "t1", null);
+    expect(mocks.measureSegmentRecording).toHaveBeenCalledWith(
+      "s1", "t1", "t1", null, { signal: expect.any(AbortSignal) },
+    );
   });
 
   it("stores malformed client figures as null without rejecting the completion", async () => {
@@ -215,6 +219,34 @@ describe("POST /api/upload/complete capture stats", () => {
     // The first completion's figures stand.
     expect(mocks.segment).toMatchObject({ status: "complete", durationMs: 2400 });
     expect(mocks.materializeTrack).toHaveBeenCalledWith("t1");
+  });
+
+  it("completes the segment when storage stalls during measurement", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let signal: AbortSignal | undefined;
+      // A read that never returns: the upload itself succeeded, so the
+      // segment must still complete once the measurement budget is spent.
+      mocks.measureSegmentRecording.mockImplementation(
+        (_s: string, _t: string, _g: string, _ua: string | null, deps: { signal: AbortSignal }) => {
+          signal = deps.signal;
+          return new Promise(() => {});
+        },
+      );
+
+      const pending = complete({ durationMs: 2500 });
+      await vi.advanceTimersByTimeAsync(60_000);
+      const res = await pending;
+
+      expect(res.status).toBe(200);
+      expect(mocks.segment).toMatchObject({ status: "complete", durationMs: 2500 });
+      expect(mocks.segment).not.toHaveProperty("encodedMediaDurationMs");
+      // The stalled work is told to stop, not left running.
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not re-measure a segment that was already complete", async () => {

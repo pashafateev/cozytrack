@@ -117,6 +117,37 @@ describe("CaptureMeter", () => {
     expect(stats.driftStdErrPpm!).toBeLessThan(5);
   });
 
+  it("measures the endpoint check over the first-to-last packet span, not from zero", async () => {
+    // A stream whose first packet is stamped 5000 ms rather than 0. That
+    // offset is not captured audio and must not count as such.
+    const header = [
+      0x1a, 0x45, 0xdf, 0xa3, 0x80,
+      0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    ];
+    const cluster = (timestampMs: number) => [
+      0x1f, 0x43, 0xb6, 0x75, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xe7, 0x82, (timestampMs >> 8) & 0xff, timestampMs & 0xff,
+      0xa3, 0x85, 0x81, 0x00, 0x00, 0x80, 0xf8,
+    ];
+    const time = clock();
+    const meter = new CaptureMeter({ now: time.now });
+    meter.markStarted();
+    for (let second = 0; second < 10; second += 1) {
+      time.set(10_000 + second * 1000);
+      const bytes = [...(second === 0 ? header : []), ...cluster(5000 + second * 1000)];
+      meter.observeChunk(new Blob([new Uint8Array(bytes)]));
+    }
+    time.set(10_000 + 10_000);
+    meter.markStopRequested();
+    meter.observeChunk(new Blob([new Uint8Array(cluster(15_000))]));
+    const stats = await meter.finish();
+
+    // 10 000 ms of media (5000 → 15 000) over 10 000 ms of capture.
+    expect(stats.driftEndpointPpm).toBeCloseTo(0, 3);
+    expect(stats.driftPpm).toBeCloseTo(0, 3);
+    expect(stats.driftStdErrPpm!).toBeLessThan(1);
+  });
+
   it("leaves the chunk flushed after stop out of the fit", async () => {
     const chunks = fixtureChunks("chromium");
     const mediaEnds = mediaEndAfterEachChunk(chunks);
