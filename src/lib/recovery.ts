@@ -169,24 +169,21 @@ async function stitchSegmentChunks(input: {
 
   const recordingKey = trackSegmentRecordingKey(sessionId, trackId, segmentId);
   // Marked before the stitched file exists, so nothing can read that file
-  // without also seeing that it is not the browser's own upload.
+  // without also seeing that it is not the browser's own upload. Figures
+  // describing that upload are cleared in the same write: once the marker is
+  // set /complete will not store them again, so nothing is left to clear if
+  // this request dies after the storage write.
   await db.trackSegment.updateMany({
     where: { id: segmentId, trackId },
-    data: { recoveredFromChunks: true },
+    data: { recoveredFromChunks: true, ...SOURCE_BOUND_FIGURES_CLEARED },
   });
   await putObjectBytes(recordingKey, merged.bytes);
 
   // Keep the segment row in sync so later segment completions don't see it
   // as forever-pending; updateMany tolerates legacy tracks without rows.
-  // The stitched file replaces whatever the browser uploaded, so figures
-  // describing that upload are cleared along with the status change.
   await db.trackSegment.updateMany({
     where: { id: segmentId, trackId },
-    data: {
-      status: "complete",
-      completedAt: new Date(),
-      ...SOURCE_BOUND_FIGURES_CLEARED,
-    },
+    data: { status: "complete", completedAt: new Date() },
   });
 
   const materialized = await materializeTrack(trackId, {
@@ -328,20 +325,14 @@ export async function recoverInterruptedTrackSegments(
         }
         // Marked before the stitched file exists, so nothing can read that
         // file without also seeing that it is not the browser's own upload.
-        // /complete refuses to publish upload-bound figures once this is set.
+        // Figures describing that upload are cleared in the same write: once
+        // the marker is set /complete will not store them again, so nothing
+        // is left to clear if this request dies after the storage write.
         await db.trackSegment.updateMany({
           where: { id: segment.id },
-          data: { recoveredFromChunks: true },
+          data: { recoveredFromChunks: true, ...SOURCE_BOUND_FIGURES_CLEARED },
         });
         await putObjectBytes(sourceKey, merged.bytes);
-        // From here materialization builds this segment from the stitched
-        // source, not from whatever the browser uploaded. A /complete that
-        // finished before the marker may have stored figures describing that
-        // upload; clear them now that it no longer applies.
-        await db.trackSegment.updateMany({
-          where: { id: segment.id },
-          data: SOURCE_BOUND_FIGURES_CLEARED,
-        });
         recoveredBytes = merged.bytes.byteLength;
         sourceReady = true;
       }
