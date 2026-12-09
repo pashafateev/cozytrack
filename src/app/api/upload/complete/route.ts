@@ -1,17 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import {
-  deleteTrackSegmentChunks,
-  trackSegmentSourceRecordingExists,
-} from "@/lib/s3";
+import { deleteTrackSegmentChunks } from "@/lib/s3";
 import { resolvePrincipal, verifyRecordingUploadToken } from "@/lib/auth";
 import { materializeTrack } from "@/lib/track-materialization";
 import { recoverInterruptedTrackSegments } from "@/lib/recovery";
 import { UploadRouteDiagnostics } from "@/lib/upload-diagnostics-server";
-import {
-  SOURCE_BOUND_FIGURES_CLEARED,
-  sanitizeCaptureStats,
-} from "@/lib/capture-stats";
+import { sanitizeCaptureStats } from "@/lib/capture-stats";
 import { measureSegmentRecording } from "@/lib/recording-media";
 
 export async function POST(req: NextRequest) {
@@ -35,6 +29,36 @@ const RECORDER_FIGURES_ALL_EMPTY = {
   encodedMediaDurationMs: null,
   encoderFamily: null,
 } as const;
+
+/**
+ * The full completion did not apply: the segment was completed or failed
+ * meanwhile, or recovery is rebuilding it from chunks. Brings it to complete
+ * if it still can be, with only the figures that describe the recorder
+ * itself. Returns false when the segment has failed.
+ */
+async function completeWithRecorderFiguresOnly(
+  segmentId: string,
+  durationMs: unknown,
+  captureStats: ReturnType<typeof sanitizeCaptureStats>,
+): Promise<boolean> {
+  try {
+    // Still open, so recovery marked it: complete it without upload-bound
+    // figures. Recovery's own later status update is conditional and yields.
+    await db.trackSegment.update({
+      where: { id: segmentId, status: { notIn: ["complete", "failed"] } },
+      data: { status: "complete", completedAt: new Date() },
+    });
+  } catch (error) {
+    if ((error as { code?: string })?.code !== "P2025") throw error;
+    const current = await db.trackSegment.findUnique({
+      where: { id: segmentId },
+      select: { status: true },
+    });
+    if (current?.status !== "complete") return false;
+  }
+  await fillRecorderFigures(segmentId, durationMs, captureStats);
+  return true;
+}
 
 /**
  * Gives a segment that recovery completed the figures only the recorder has.
@@ -70,60 +94,6 @@ async function fillRecorderFigures(
   }
 }
 
-// One existence check; it gets a short deadline of its own.
-const SOURCE_CHECK_TIMEOUT_MS = 3_000;
-
-/**
- * The file was measured at the logical key because no preserved source
- * existed then. If one exists now, it was written in the meantime, and
- * materialization will build the track from that source rather than from the
- * file that was measured. The figures tied to the measured file are then
- * cleared instead of being left to describe the wrong audio. If the check
- * fails or stalls, the same is done: the binding could not be confirmed.
- *
- * Recovery clears the same figures after it writes a stitched source, so the
- * two cover both orders: whichever finishes last, the figures do not survive
- * a source that came from somewhere else.
- */
-async function unbindStaleMeasurement(
-  sessionId: string,
-  trackId: string,
-  segmentId: string,
-): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let stale = true;
-  try {
-    stale = await Promise.race([
-      trackSegmentSourceRecordingExists(sessionId, trackId, segmentId),
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`source check exceeded ${SOURCE_CHECK_TIMEOUT_MS} ms`)),
-          SOURCE_CHECK_TIMEOUT_MS,
-        );
-      }),
-    ]);
-  } catch (error) {
-    console.error(
-      `[complete] segment=${segmentId} could not re-check its measurement:`,
-      error,
-    );
-  } finally {
-    clearTimeout(timer);
-  }
-  if (!stale) return;
-  try {
-    await db.trackSegment.update({
-      where: { id: segmentId },
-      data: SOURCE_BOUND_FIGURES_CLEARED,
-    });
-  } catch (error) {
-    console.error(
-      `[complete] segment=${segmentId} could not clear a stale measurement:`,
-      error,
-    );
-  }
-}
-
 // The upload has already succeeded by the time the file is measured, so the
 // measurement gets a fixed time budget and never more. Typical cost is two
 // small range reads.
@@ -139,11 +109,7 @@ async function measureMedia(
   trackId: string,
   segmentId: string,
   recorderUserAgent: string | null,
-): Promise<{
-  encodedMediaDurationMs?: number | null;
-  encoderFamily?: string | null;
-  measuredFrom?: "source" | "logical" | null;
-}> {
+): Promise<{ encodedMediaDurationMs?: number | null; encoderFamily?: string | null }> {
   const budget = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -169,7 +135,10 @@ async function measureMedia(
     ) {
       return {};
     }
-    return measured;
+    return {
+      encodedMediaDurationMs: measured.encodedMediaDurationMs,
+      encoderFamily: measured.encoderFamily,
+    };
   } catch (error) {
     console.error(
       `[complete] segment=${segmentId} media measurement failed:`,
@@ -257,20 +226,29 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       // Measured before the segment is published as complete: from then on a
       // concurrent completion may materialize the logical track over the
       // default segment's key.
-      const { measuredFrom, ...measured } = await measureMedia(
+      const measured = await measureMedia(
         sessionId,
         trackId,
         segmentId,
         captureStats?.recorderUserAgent ?? null,
       );
-      // The status was read before the storage reads above. Complete the
-      // segment only if it is still eligible, so a segment that recovery
-      // failed, or a concurrent request completed, in the meantime is not
-      // overwritten.
-      let completedHere = false;
+      // The status was read before the storage reads above, so the update is
+      // conditional: a segment that recovery failed, or that was completed
+      // meanwhile, is not overwritten.
+      //
+      // It also requires that recovery has not marked the segment as rebuilt
+      // from chunks. The measured duration and the browser's drift figures
+      // describe the browser's own upload; recovery sets its marker before
+      // its stitched file exists, so if that file could have been measured,
+      // or is about to replace the upload, this condition fails and those
+      // figures are never published against it.
       try {
         await db.trackSegment.update({
-          where: { id: segmentId, status: { notIn: ["complete", "failed"] } },
+          where: {
+            id: segmentId,
+            status: { notIn: ["complete", "failed"] },
+            recoveredFromChunks: false,
+          },
           data: {
             status: "complete",
             durationMs: durationMs ?? null,
@@ -279,27 +257,14 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
             ...measured,
           },
         });
-        completedHere = true;
       } catch (error) {
         if ((error as { code?: string })?.code !== "P2025") throw error;
-        const current = await db.trackSegment.findUnique({
-          where: { id: segmentId },
-          select: { status: true },
-        });
-        if (current?.status !== "complete") {
+        if (!(await completeWithRecorderFiguresOnly(segmentId, durationMs, captureStats))) {
           return NextResponse.json(
             { error: "Track segment is terminal" },
             { status: 409 },
           );
         }
-        // Completed concurrently, possibly by recovery. The server-measured
-        // fields are deliberately not offered here: the file was measured
-        // before recovery ran, and recovery may have rebuilt it from chunk
-        // parts, so that measurement may describe a different file.
-        await fillRecorderFigures(segmentId, durationMs, captureStats);
-      }
-      if (completedHere && measuredFrom === "logical") {
-        await unbindStaleMeasurement(sessionId, trackId, segmentId);
       }
     }
 

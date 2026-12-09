@@ -62,6 +62,7 @@ const INGEST_SEGMENT_SELECT = {
   completedAt: true,
   // Browser wall-clock duration reported at completion.
   durationMs: true,
+  recoveredFromChunks: true,
   captureWallDurationMs: true,
   encodedMediaDurationMs: true,
   driftPpm: true,

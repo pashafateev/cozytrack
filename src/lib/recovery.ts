@@ -168,6 +168,12 @@ async function stitchSegmentChunks(input: {
   }
 
   const recordingKey = trackSegmentRecordingKey(sessionId, trackId, segmentId);
+  // Marked before the stitched file exists, so nothing can read that file
+  // without also seeing that it is not the browser's own upload.
+  await db.trackSegment.updateMany({
+    where: { id: segmentId, trackId },
+    data: { recoveredFromChunks: true },
+  });
   await putObjectBytes(recordingKey, merged.bytes);
 
   // Keep the segment row in sync so later segment completions don't see it
@@ -320,12 +326,18 @@ export async function recoverInterruptedTrackSegments(
           // partial marker after this segment becomes complete.
           await persistPartial();
         }
+        // Marked before the stitched file exists, so nothing can read that
+        // file without also seeing that it is not the browser's own upload.
+        // /complete refuses to publish upload-bound figures once this is set.
+        await db.trackSegment.updateMany({
+          where: { id: segment.id },
+          data: { recoveredFromChunks: true },
+        });
         await putObjectBytes(sourceKey, merged.bytes);
         // From here materialization builds this segment from the stitched
-        // source, not from whatever the browser uploaded. A concurrent
-        // /complete may have stored figures describing that upload; clear
-        // them after the write, so whichever side finishes last, they do not
-        // outlive it. (/complete checks for this source after it writes.)
+        // source, not from whatever the browser uploaded. A /complete that
+        // finished before the marker may have stored figures describing that
+        // upload; clear them now that it no longer applies.
         await db.trackSegment.updateMany({
           where: { id: segment.id },
           data: SOURCE_BOUND_FIGURES_CLEARED,

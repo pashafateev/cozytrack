@@ -274,6 +274,7 @@ track also carries `segmentCount` and `segments`, one entry per recorder run
 | `startedAt` | server | When the segment row was created (its first presign). Close to, but not, the instant capture began. |
 | `completedAt` | server | When the segment completed. |
 | `durationMs` | browser | Wall-clock duration reported at completion. |
+| `recoveredFromChunks` | server | `true` when server-side recovery rebuilt the segment's audio from uploaded chunk parts. Such a segment may have gaps and carries no measured duration or drift figures. |
 | `captureWallDurationMs` | browser | `performance.now()` time from recorder start to stop request. |
 | `encodedMediaDurationMs` | server | Media duration measured from the stored file: last packet pts + duration, minus first packet pts. |
 | `driftPpm` | browser | Drift of the encoded media timeline against `performance.now()`, in parts per million. Negative means the recording runs short of real time. |

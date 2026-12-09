@@ -491,6 +491,7 @@ describe("ingest lifecycle service integration", () => {
       startedAt: expect.any(String),
       completedAt: expect.any(String),
       durationMs: 2_520,
+      recoveredFromChunks: false,
       captureWallDurationMs: 2_500,
       encodedMediaDurationMs: 2_459,
       driftPpm: -520.5,

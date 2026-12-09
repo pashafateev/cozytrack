@@ -102,6 +102,11 @@ model TrackSegment {
   durationMs           Int?
   startedAt            DateTime  @default(now())
   completedAt          DateTime?
+  // True once server-side recovery has rebuilt this segment's audio from its
+  // uploaded chunk parts, so it is not (or will not be) the file the browser
+  // uploaded and may have gaps. Recovery sets it before it writes the
+  // stitched file: anything able to read that file can already see this.
+  recoveredFromChunks  Boolean   @default(false)
   // Capture and drift measurements (issue #142). Measurement only: source
   // media is never resampled or altered here. All null when not measured,
   // e.g. for a segment completed by server-side recovery.
