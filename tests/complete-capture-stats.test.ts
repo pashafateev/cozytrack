@@ -17,7 +17,13 @@ vi.mock("@/lib/db", () => ({
   db: {
     track: {
       findUnique: vi.fn(async () => (mocks.track ? { ...mocks.track } : null)),
-      updateMany: vi.fn(async () => ({ count: 1 })),
+      updateMany: vi.fn(async ({ where, data }: { where: Row; data: Row }) => {
+        if (typeof where.status === "string" && mocks.track?.status !== where.status) {
+          return { count: 0 };
+        }
+        mocks.track = { ...mocks.track, ...data };
+        return { count: 1 };
+      }),
     },
     trackSegment: {
       findUnique: vi.fn(async () => (mocks.segment ? { ...mocks.segment } : null)),
@@ -463,6 +469,21 @@ describe("POST /api/upload/complete capture stats", () => {
       encodedMediaDurationMs: 4_617_578,
       encoderFamily: "webkit",
     });
+  });
+
+  it("brings the track's total duration up to date when a late completion supplies a segment's duration", async () => {
+    // Recovery completed the segment and the track; neither knows a duration.
+    mocks.segment = { ...mocks.segment, status: "complete" };
+    mocks.track = { ...mocks.track, status: "complete", durationMs: null };
+
+    const res = await complete({ durationMs: 2500, captureStats: FULL_STATS });
+
+    expect(res.status).toBe(200);
+    expect(mocks.segment).toMatchObject({ durationMs: 2500 });
+    // Ingest must not report a segment duration the track total leaves out.
+    expect(mocks.track).toMatchObject({ status: "complete", durationMs: 2500 });
+    expect(((await res.json()) as { durationMs: number }).durationMs).toBe(2500);
+    expect(mocks.materializeTrack).not.toHaveBeenCalled();
   });
 
   it("does not attach the browser's drift figures to a segment recovery rebuilt from chunks", async () => {
