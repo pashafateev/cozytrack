@@ -53,19 +53,19 @@ class FakeRecorder implements RecorderLike {
   stopGate: Promise<void> | null = null;
   stopBlob = new Blob(["final-recording"], { type: "audio/webm" });
 
-  endedHandler: (() => void) | null = null;
+  endedHandler: ((reason: "ended" | "error") => void) | null = null;
 
   onChunk(callback: (chunk: Blob, index: number) => void): void {
     this.handler = callback;
   }
 
-  onEnded(callback: () => void): void {
+  onEnded(callback: (reason: "ended" | "error") => void): void {
     this.endedHandler = callback;
   }
 
   /** The recorder stops by itself, e.g. because its input track ended. */
-  emitEnded(): void {
-    this.endedHandler?.();
+  emitEnded(reason: "ended" | "error" = "ended"): void {
+    this.endedHandler?.(reason);
   }
 
   async start(timeSliceMs?: number): Promise<void> {
@@ -281,7 +281,10 @@ function makeHarness(
       onRecoveryBackup: (m) => events.recovery.push(m),
       onBackupError: (message) => events.errors.push(message),
       onBackupUnavailable: (spec) => events.unavailable.push(spec.participantName),
-      onRecorderEnded: (spec) => events.recorderEnded.push(spec.participantName),
+      onRecorderEnded: (spec, reason) =>
+        events.recorderEnded.push(
+          reason === "ended" ? spec.participantName : `${spec.participantName}:${reason}`,
+        ),
       onTiming: (event) => events.timing.push(event),
     },
   });
@@ -1107,6 +1110,45 @@ describe("RecordingLifecycleController unexpected recorder end", () => {
     h.advance(5_000);
     await h.controller.stop();
     expect(h.uploadApi.completeUpload).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("RecordingLifecycleController recorder end reasons", () => {
+  it("passes on whether the recorder failed or merely ended", async () => {
+    const h = makeHarness();
+    await h.controller.start([slotSpec(1), slotSpec(2)], START_OPTS);
+
+    h.recorders[0].emitEnded("ended");
+    h.recorders[1].emitEnded("error");
+
+    expect(h.events.recorderEnded).toEqual(["Local Ch 1", "Local Ch 2:error"]);
+  });
+
+  it("concludes a slot whose recorder captured nothing instead of publishing an empty file", async () => {
+    const h = makeHarness();
+    await h.controller.start([primarySpec()], START_OPTS);
+    h.advance(10_000);
+    h.recorders[0].stopError = Object.assign(new Error("No recording data was captured"), {
+      name: "NoRecordingDataError",
+    });
+
+    const result = await h.controller.stop();
+
+    expect(result).toEqual({ stopped: true, anyCompleted: false });
+    // No final recording.webm is uploaded...
+    expect(h.log.filter((line) => line.includes(":9999"))).toEqual([]);
+    // ...and the server track is concluded without one, so it converges to
+    // failed rather than sitting in "recording" and blocking finalize.
+    expect(h.uploadApi.completeUpload).toHaveBeenCalledTimes(1);
+    expect(h.uploadApi.completeUpload).toHaveBeenCalledWith(
+      "session-1",
+      "track-primary",
+      undefined,
+      "token-primary",
+      "segment-primary",
+    );
+    // The host is told.
+    expect(h.backupStore.markBackupFailed).toHaveBeenCalledTimes(1);
   });
 });
 

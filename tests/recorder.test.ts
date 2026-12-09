@@ -180,6 +180,43 @@ describe("CozyRecorder", () => {
     expect(requested).not.toHaveBeenCalled();
   });
 
+  it("rejects a stop that captured nothing", async () => {
+    // The microphone ends before producing audio: only an empty chunk, then
+    // stop. An empty recording must not be handed back as a take.
+    FakeMediaRecorder.finalData = "";
+    const recorder = new CozyRecorder(fakeStream());
+    await recorder.start(5000);
+
+    const outcome = recorder.stop().then(
+      () => "resolved",
+      (error: Error) => error.name,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await outcome).toBe("NoRecordingDataError");
+
+    // And again once the recorder is already over.
+    await expect(recorder.stop()).rejects.toMatchObject({ name: "NoRecordingDataError" });
+  });
+
+  it("says why the recorder ended on its own", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const reasons: string[] = [];
+    const trackEnded = new CozyRecorder(fakeStream());
+    trackEnded.onEnded((reason) => reasons.push(reason));
+    await trackEnded.start(5000);
+    FakeMediaRecorder.instances[0].stop();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const failed = new CozyRecorder(fakeStream());
+    failed.onEnded((reason) => reasons.push(reason));
+    await failed.start(5000);
+    FakeMediaRecorder.instances[1].emit("error");
+    FakeMediaRecorder.instances[1].stop();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(reasons).toEqual(["ended", "error"]);
+  });
+
   it("skips empty chunks", async () => {
     const recorder = new CozyRecorder(fakeStream());
     const indexes: number[] = [];
