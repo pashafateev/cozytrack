@@ -16,6 +16,8 @@ const jetbrains = localFont({
   variable: "--font-jetbrains",
   weight: "400 500",
   display: "swap",
+  // Only some routes render monospace text; don't preload the full font everywhere.
+  preload: false,
 });
 
 export const metadata: Metadata = {
