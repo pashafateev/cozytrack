@@ -52,7 +52,7 @@ describe("CaptureMeter", () => {
       // 520 ppm slow would: wall = media / (1 - 520e-6), plus a fixed lag.
       for (const [index, chunk] of chunks.entries()) {
         time.set(10_000 + mediaEnds[index]! / (1 - 520e-6) + 35);
-        meter.observeChunk(new Blob([chunk]));
+        meter.observeChunk(new Blob([chunk as BlobPart]));
       }
       time.set(10_000 + 2600);
       meter.markStopRequested();
@@ -74,14 +74,14 @@ describe("CaptureMeter", () => {
     meter.markStarted();
     for (const [index, chunk] of chunks.slice(0, 3).entries()) {
       time.set(10_000 + mediaEnds[index]!);
-      meter.observeChunk(new Blob([chunk]));
+      meter.observeChunk(new Blob([chunk as BlobPart]));
     }
     time.set(10_000 + 2500);
     meter.markStopRequested();
     // The final chunk can arrive long after the audio it holds was captured
     // (issue #216): its arrival time says nothing about the media clock.
     time.set(10_000 + 9000);
-    meter.observeChunk(new Blob([chunks[3]!]));
+    meter.observeChunk(new Blob([chunks[3] as BlobPart]));
     const stats = await meter.finish();
 
     expect(stats.driftSampleCount).toBe(3);

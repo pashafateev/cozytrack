@@ -6,6 +6,8 @@ import {
   type S3Client,
 } from "@aws-sdk/client-s3";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
 
@@ -218,6 +220,7 @@ async function recordCompleteTrack(
   participantName: string,
   recordingBytes: Uint8Array,
   durationMs: number,
+  captureStats?: Record<string, unknown>,
 ): Promise<string> {
   const trackId = `track-${randomUUID()}`;
 
@@ -255,7 +258,7 @@ async function recordCompleteTrack(
   const complete = await modules.completeUpload(
     postJson(
       "/api/upload/complete",
-      { sessionId, trackId, durationMs },
+      { sessionId, trackId, durationMs, ...(captureStats ? { captureStats } : {}) },
       { "x-cozytrack-recording-token": startBody.recordingToken },
     ),
   );
@@ -432,6 +435,108 @@ describe("ingest lifecycle service integration", () => {
       { params: Promise.resolve({ id: `session-${randomUUID()}` }) },
     );
     expect(missing.status).toBe(404);
+  });
+
+  it("exposes segments with server-measured media duration and recorder drift stats", async () => {
+    const sessionId = await createSession("Ingest drift session");
+    // A real Chromium MediaRecorder file: its last packet ends at 2459 ms.
+    const recording = new Uint8Array(
+      readFileSync(path.resolve(__dirname, "../fixtures/webm/chromium.webm")),
+    );
+    const userAgent =
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+    const measuredTrackId = await recordCompleteTrack(
+      sessionId,
+      "Measured Host",
+      recording,
+      2_520,
+      {
+        captureWallDurationMs: 2_500,
+        driftPpm: -520.5,
+        driftStdErrPpm: 12.25,
+        driftSampleCount: 4,
+        driftSpanMs: 2_100,
+        recorderUserAgent: userAgent,
+        // Not client-settable: the server measures these from the file.
+        encodedMediaDurationMs: 1,
+        encoderFamily: "spoofed",
+      },
+    );
+    await finalizeToReady(sessionId);
+
+    const detail = await modules.getIngestSession(
+      getRequest(`/api/ingest/sessions/${sessionId}`),
+      { params: Promise.resolve({ id: sessionId }) },
+    );
+    expect(detail.status).toBe(200);
+    const body = (await detail.json()) as {
+      tracks: Array<Record<string, unknown> & { segments: Array<Record<string, unknown>> }>;
+    };
+    const [track] = body.tracks;
+
+    expect(track).toMatchObject({
+      id: measuredTrackId,
+      status: "complete",
+      durationMs: 2_520,
+      segmentCount: 1,
+    });
+    expect(track.segments).toHaveLength(1);
+    expect(track.segments[0]).toEqual({
+      id: measuredTrackId,
+      segmentIndex: 0,
+      status: "complete",
+      startedAt: expect.any(String),
+      completedAt: expect.any(String),
+      durationMs: 2_520,
+      captureWallDurationMs: 2_500,
+      encodedMediaDurationMs: 2_459,
+      driftPpm: -520.5,
+      driftStdErrPpm: 12.25,
+      driftSampleCount: 4,
+      driftSpanMs: 2_100,
+      recorderUserAgent: userAgent,
+      encoderFamily: "chrome",
+    });
+    // Measuring must leave the stored media byte-identical.
+    const stored = await modules.s3.getObjectBytes(
+      modules.s3.trackRecordingKey(sessionId, measuredTrackId),
+    );
+    expect(Buffer.from(stored).equals(Buffer.from(recording))).toBe(true);
+  });
+
+  it("reports unmeasured segments with null measurement fields", async () => {
+    const sessionId = await createSession("Ingest unmeasured session");
+    // Not parseable WebM and no recorder stats, like a pre-#142 client.
+    const trackId = await recordCompleteTrack(
+      sessionId,
+      "Unmeasured Host",
+      new Uint8Array([5, 6, 7]),
+      2_500,
+    );
+    await finalizeToReady(sessionId);
+
+    const detail = await modules.getIngestSession(
+      getRequest(`/api/ingest/sessions/${sessionId}`),
+      { params: Promise.resolve({ id: sessionId }) },
+    );
+    const body = (await detail.json()) as {
+      tracks: Array<{ segmentCount: number; segments: Array<Record<string, unknown>> }>;
+    };
+
+    expect(body.tracks[0].segmentCount).toBe(1);
+    expect(body.tracks[0].segments[0]).toMatchObject({
+      id: trackId,
+      status: "complete",
+      durationMs: 2_500,
+      captureWallDurationMs: null,
+      encodedMediaDurationMs: null,
+      driftPpm: null,
+      driftStdErrPpm: null,
+      driftSampleCount: null,
+      driftSpanMs: null,
+      recorderUserAgent: null,
+      encoderFamily: null,
+    });
   });
 
   it("serves a presigned download that fetches the stored recording bytes", async () => {

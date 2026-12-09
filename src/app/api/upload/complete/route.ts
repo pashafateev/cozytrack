@@ -5,12 +5,54 @@ import { resolvePrincipal, verifyRecordingUploadToken } from "@/lib/auth";
 import { materializeTrack } from "@/lib/track-materialization";
 import { recoverInterruptedTrackSegments } from "@/lib/recovery";
 import { UploadRouteDiagnostics } from "@/lib/upload-diagnostics-server";
+import { sanitizeCaptureStats } from "@/lib/capture-stats";
+import { measureSegmentRecording } from "@/lib/recording-media";
 
 export async function POST(req: NextRequest) {
   const diagnostics = new UploadRouteDiagnostics("complete");
   const response = await complete(req, diagnostics);
   diagnostics.finish(response.status);
   return response;
+}
+
+/**
+ * Measures the encoded media duration from the stored segment file — never
+ * from the client — before materialization can replace that file. Purely
+ * observational: a failure here leaves the fields null and must not affect
+ * the completion.
+ */
+async function recordMeasuredMedia(
+  sessionId: string,
+  trackId: string,
+  segmentId: string,
+  recorderUserAgent: string | null,
+): Promise<void> {
+  try {
+    const measured = await measureSegmentRecording(
+      sessionId,
+      trackId,
+      segmentId,
+      recorderUserAgent,
+    );
+    if (
+      measured.encodedMediaDurationMs === null &&
+      measured.encoderFamily === null
+    ) {
+      return;
+    }
+    await db.trackSegment.update({
+      where: { id: segmentId },
+      data: {
+        encodedMediaDurationMs: measured.encodedMediaDurationMs,
+        encoderFamily: measured.encoderFamily,
+      },
+    });
+  } catch (error) {
+    console.error(
+      `[complete] segment=${segmentId} media measurement failed:`,
+      error,
+    );
+  }
 }
 
 async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
@@ -80,14 +122,24 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     }
 
     if (existingSegment.status !== "complete") {
+      // Recorder-side measurements (issue #142). Absent on recovery
+      // completions, which did not record the segment themselves.
+      const captureStats = sanitizeCaptureStats(body?.captureStats);
       await db.trackSegment.update({
         where: { id: segmentId },
         data: {
           status: "complete",
           durationMs: durationMs ?? null,
           completedAt: new Date(),
+          ...(captureStats ?? {}),
         },
       });
+      await recordMeasuredMedia(
+        sessionId,
+        trackId,
+        segmentId,
+        captureStats?.recorderUserAgent ?? null,
+      );
     }
 
     const segments = await db.trackSegment.findMany({
