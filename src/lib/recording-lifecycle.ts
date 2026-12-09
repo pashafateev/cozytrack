@@ -273,6 +273,9 @@ export class RecordingLifecycleController {
     { seq: number; manifest: RecordingBackupManifest | null }
   >();
   private slotErrors = new Map<string, { seq: number; message: string | null }>();
+  // In-flight writes of chunks that arrived after their slot's stop failed,
+  // keyed by backup id. See keepLateChunk and settleLateWrites.
+  private lateWrites = new Map<string, Set<Promise<void>>>();
 
   constructor(private readonly deps: RecordingLifecycleDeps) {}
 
@@ -699,33 +702,77 @@ export class RecordingLifecycleController {
    * now be tracking a new take that this audio is no part of.
    */
   private keepLateChunk(slot: SlotState, chunk: Blob, index: number): void {
-    if (slot.backupId) {
-      void this.deps.backupStore
-        .saveChunk({
-          sessionId: this.deps.sessionId,
-          trackId: slot.trackId,
-          segmentId: slot.segmentId,
-          chunkIndex: index,
-          chunk,
-          capturedAt: new Date(),
-        })
-        .catch((backupErr) => {
-          console.error("Failed to keep late recording chunk in local backup:", backupErr);
-        });
-    }
-    void (async () => {
-      const url = await this.deps.uploadApi.getPresignedUploadUrl(
-        this.deps.sessionId,
-        slot.trackId,
-        index,
-        undefined,
-        { segmentId: slot.segmentId },
-        slot.uploadToken,
+    const writes: Promise<void>[] = [];
+    const backupId = slot.backupId;
+    if (backupId) {
+      writes.push(
+        this.deps.backupStore
+          .saveChunk({
+            sessionId: this.deps.sessionId,
+            trackId: slot.trackId,
+            segmentId: slot.segmentId,
+            chunkIndex: index,
+            chunk,
+            capturedAt: new Date(),
+          })
+          .then((backup) => {
+            // The studio offers retry and download from the surfaced
+            // manifest. If it is still showing this slot's backup, it has to
+            // learn about the new chunk — which may be the first one.
+            const surfaced = this.slotManifests.get(slot.key)?.manifest;
+            if (backup && surfaced?.id === backupId) {
+              this.surfaceManifest(slot.key, backup);
+            }
+          })
+          .catch((backupErr) => {
+            console.error("Failed to keep late recording chunk in local backup:", backupErr);
+          }),
       );
-      await this.deps.uploadApi.uploadChunk(url, chunk);
-    })().catch((uploadErr) => {
-      console.error("Failed to upload late recording chunk:", uploadErr);
-    });
+    }
+    writes.push(
+      (async () => {
+        const url = await this.deps.uploadApi.getPresignedUploadUrl(
+          this.deps.sessionId,
+          slot.trackId,
+          index,
+          undefined,
+          { segmentId: slot.segmentId },
+          slot.uploadToken,
+        );
+        await this.deps.uploadApi.uploadChunk(url, chunk);
+      })().catch((uploadErr) => {
+        console.error("Failed to upload late recording chunk:", uploadErr);
+      }),
+    );
+
+    // Remembered until done, so recovery of this backup can wait for them.
+    const key = backupId ?? recordingBackupId(this.deps.sessionId, slot.segmentId);
+    const inFlight = this.lateWrites.get(key) ?? new Set<Promise<void>>();
+    this.lateWrites.set(key, inFlight);
+    for (const write of writes) {
+      inFlight.add(write);
+      void write.finally(() => {
+        inFlight.delete(write);
+        if (inFlight.size === 0 && this.lateWrites.get(key) === inFlight) {
+          this.lateWrites.delete(key);
+        }
+      });
+    }
+  }
+
+  /**
+   * Resolves once no late chunk of the given backup is still being written.
+   * Recovery must wait on this before it builds a recording from the backup:
+   * otherwise a tail that is still being saved can be left out, and the
+   * backup cleared underneath it. It cannot wait for a chunk the recorder has
+   * not delivered yet.
+   */
+  async settleLateWrites(backupId: string): Promise<void> {
+    for (;;) {
+      const inFlight = this.lateWrites.get(backupId);
+      if (!inFlight || inFlight.size === 0) return;
+      await Promise.allSettled(Array.from(inFlight));
+    }
   }
 
   // ---- Stop pipeline ----
