@@ -59,6 +59,9 @@ const CLUSTER_ID_BYTES = [0x1f, 0x43, 0xb6, 0x75];
 // is skipped rather than buffered.
 const MAX_LEAF_BYTES = 4 * 1024 * 1024;
 const DEFAULT_TIMESTAMP_SCALE_NS = 1_000_000;
+// A genuine cluster start parses the rest of the tail once; this leaves room
+// for a few false candidates before it.
+const TAIL_PARSE_BUDGET_FACTOR = 4;
 
 const OPUS_FRAME_MS = [
   // SILK-only: NB, MB, WB
@@ -112,6 +115,11 @@ export class WebmTimelineReader {
   private pending: Uint8Array = new Uint8Array(0);
   private skipRemaining = 0;
   private failed = false;
+  // Stream offset of the first byte not yet consumed.
+  private offset = 0;
+  // Furthest end any sized container has declared. The stream is whole only
+  // once it has been read at least this far.
+  private declaredEnd = 0;
   private started: boolean;
   private timestampScaleNs: number;
   private clusterTimestamp: number | null = null;
@@ -130,9 +138,23 @@ export class WebmTimelineReader {
     this.codecId = options.codecId ?? null;
   }
 
-  /** True when every byte pushed so far was consumed as whole elements. */
+  /**
+   * True when the input so far is a whole stream: every byte was consumed as
+   * whole elements, and no sized container declared content beyond it.
+   * Unknown-size containers, which live recorders write, declare no end.
+   */
   get atElementBoundary(): boolean {
-    return !this.failed && this.pending.length === 0 && this.skipRemaining === 0;
+    return (
+      !this.failed &&
+      this.pending.length === 0 &&
+      this.skipRemaining === 0 &&
+      this.offset >= this.declaredEnd
+    );
+  }
+
+  /** Bytes consumed so far: a measure of parsing work done. */
+  get consumedBytes(): number {
+    return this.offset;
   }
 
   /** True once the input turned out not to be parseable WebM. */
@@ -146,6 +168,7 @@ export class WebmTimelineReader {
     if (this.skipRemaining > 0) {
       const skipped = Math.min(this.skipRemaining, bytes.length);
       this.skipRemaining -= skipped;
+      this.offset += skipped;
       bytes = bytes.subarray(skipped);
       if (bytes.length === 0) return;
     }
@@ -159,10 +182,10 @@ export class WebmTimelineReader {
     let pos = 0;
     while (pos < buffer.length) {
       const idLength = vintLength(buffer[pos]!);
-      if (idLength === 0 || idLength > 4) return this.fail();
+      if (idLength === 0 || idLength > 4) return this.fail(pos);
       if (pos + idLength >= buffer.length) break;
       const sizeLength = vintLength(buffer[pos + idLength]!);
-      if (sizeLength === 0) return this.fail();
+      if (sizeLength === 0) return this.fail(pos);
       const headerLength = idLength + sizeLength;
       if (pos + headerLength > buffer.length) break;
 
@@ -177,16 +200,19 @@ export class WebmTimelineReader {
 
       if (!this.started) {
         const expected = this.options.resumeAtCluster ? ID_CLUSTER : ID_EBML;
-        if (id !== expected) return this.fail();
+        if (id !== expected) return this.fail(pos);
         this.started = true;
       }
 
       if (CONTAINERS.has(id)) {
         if (id === ID_CLUSTER) this.clusterTimestamp = null;
         pos += headerLength;
+        if (!unknownSize) {
+          this.declaredEnd = Math.max(this.declaredEnd, this.offset + pos + size);
+        }
         continue;
       }
-      if (unknownSize) return this.fail();
+      if (unknownSize) return this.fail(pos);
 
       const payloadStart = pos + headerLength;
       const available = buffer.length - payloadStart;
@@ -203,6 +229,7 @@ export class WebmTimelineReader {
         pos = buffer.length;
       }
     }
+    this.offset += pos;
     // Copy so a large input buffer is not kept alive by a few leftover bytes.
     this.pending = buffer.slice(pos);
   }
@@ -224,7 +251,8 @@ export class WebmTimelineReader {
     return this.timestampScaleNs;
   }
 
-  private fail(): void {
+  private fail(consumed: number): void {
+    this.offset += consumed;
     this.failed = true;
     this.pending = new Uint8Array(0);
   }
@@ -295,17 +323,25 @@ export function measureWebmTimeline(file: Uint8Array): WebmTimeline {
  * byte. Returns null when that is not possible (no cluster starts inside the
  * tail, or the file does not end on an element boundary); read the whole file
  * with measureWebmTimeline then.
+ *
+ * The four Cluster ID bytes can occur many times in a crafted tail, each one
+ * a candidate that may parse a long way before failing. Total parsing across
+ * candidates is capped at a few times the tail's length, so the search stays
+ * linear; past the cap it gives up and returns null. `cost`, when given,
+ * receives the bytes parsed.
  */
 export function measureWebmTimelineFromEnds(
   head: Uint8Array,
   tail: Uint8Array,
+  cost?: { parsedBytes: number },
 ): WebmTimeline | null {
   const headReader = new WebmTimelineReader();
   headReader.push(head);
   const start = headReader.snapshot();
   if (headReader.invalid || start.firstPacketPtsMs === null) return null;
 
-  for (let i = 0; i + CLUSTER_ID_BYTES.length <= tail.length; i += 1) {
+  let budget = tail.length * TAIL_PARSE_BUDGET_FACTOR;
+  for (let i = 0; i + CLUSTER_ID_BYTES.length <= tail.length && budget > 0; i += 1) {
     if (
       tail[i] !== CLUSTER_ID_BYTES[0] ||
       tail[i + 1] !== CLUSTER_ID_BYTES[1] ||
@@ -320,6 +356,8 @@ export function measureWebmTimelineFromEnds(
       codecId: start.codecId,
     });
     tailReader.push(tail.subarray(i));
+    budget -= tailReader.consumedBytes;
+    if (cost) cost.parsedBytes += tailReader.consumedBytes;
     const end = tailReader.snapshot();
     // The four ID bytes can also occur by chance inside audio data; a real
     // cluster start is one the rest of the file parses from without leftovers.
