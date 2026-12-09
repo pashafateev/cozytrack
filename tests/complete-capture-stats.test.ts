@@ -74,6 +74,16 @@ import { POST as completeUpload } from "@/app/api/upload/complete/route";
 const SAFARI_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
+const FULL_STATS = {
+  captureWallDurationMs: 2480,
+  driftPpm: -520,
+  driftStdErrPpm: 2,
+  driftSampleCount: 900,
+  driftSpanMs: 2400,
+  driftEndpointPpm: -518,
+  recorderUserAgent: SAFARI_UA,
+};
+
 function complete(body: Row) {
   return completeUpload(
     new NextRequest("http://localhost/api/upload/complete", {
@@ -88,7 +98,13 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(console, "log").mockImplementation(() => {});
   mocks.track = { id: "t1", sessionId: "s1", takeId: null, status: "recording" };
-  mocks.segment = { id: "t1", trackId: "t1", segmentIndex: 0, status: "recording" };
+  mocks.segment = {
+    id: "t1",
+    trackId: "t1",
+    segmentIndex: 0,
+    status: "recording",
+    recoveredFromChunks: false,
+  };
   mocks.materializeTrack.mockResolvedValue({ status: "complete" });
   mocks.measureSegmentRecording.mockResolvedValue({
     encodedMediaDurationMs: 4_617_578,
@@ -339,89 +355,67 @@ describe("POST /api/upload/complete capture stats", () => {
     }
   });
 
-  it("discards a measurement of the logical file once recovery has written a separate source", async () => {
-    // Recovery stitched a source from chunk parts after the logical file was
-    // measured, and this request still won the status update. Materialization
-    // will use that source, so the measurement no longer describes the
-    // segment's audio.
+  it("publishes only the recorder's own figures for a segment recovery is rebuilding from chunks", async () => {
+    // Recovery has marked the segment as rebuilt from chunk parts, written
+    // its stitched file, and not yet marked the segment complete. This
+    // request measures that stitched file and wins the status update.
+    mocks.measureSegmentRecording.mockImplementation(async () => {
+      mocks.segment = { ...mocks.segment, recoveredFromChunks: true };
+      return { encodedMediaDurationMs: 1900, encoderFamily: "chrome", measuredFrom: "source" };
+    });
+
+    const res = await complete({ durationMs: 2500, captureStats: FULL_STATS });
+
+    expect(res.status).toBe(200);
+    // Complete, with what describes the recorder...
+    expect(mocks.segment).toMatchObject({
+      status: "complete",
+      recoveredFromChunks: true,
+      durationMs: 2500,
+      captureWallDurationMs: 2480,
+      recorderUserAgent: SAFARI_UA,
+    });
+    // ...and nothing that describes the browser's upload, which is no longer
+    // the audio this segment holds.
+    for (const field of [
+      "encodedMediaDurationMs", "encoderFamily", "driftPpm", "driftStdErrPpm",
+      "driftSampleCount", "driftSpanMs", "driftEndpointPpm",
+    ]) {
+      expect(mocks.segment).not.toHaveProperty(field);
+    }
+    expect(mocks.materializeTrack).toHaveBeenCalledWith("t1");
+  });
+
+  it("returns 409 when recovery fails a chunk-rebuilt segment during the request", async () => {
+    mocks.measureSegmentRecording.mockImplementation(async () => {
+      mocks.segment = { ...mocks.segment, recoveredFromChunks: true, status: "failed" };
+      return { encodedMediaDurationMs: null, encoderFamily: null, measuredFrom: null };
+    });
+
+    const res = await complete({ durationMs: 2500, captureStats: FULL_STATS });
+
+    expect(res.status).toBe(409);
+    expect(mocks.segment).toMatchObject({ status: "failed" });
+  });
+
+  it("keeps valid figures when materialization preserves the same upload at the source key", async () => {
+    // A concurrent completion copies this segment's own upload to its
+    // preserved source key. The bytes are the same: nothing is stale.
     mocks.sourceExists.mockResolvedValue(true);
 
-    const res = await complete({ durationMs: 2500 });
+    const res = await complete({ durationMs: 2500, captureStats: FULL_STATS });
 
     expect(res.status).toBe(200);
     expect(mocks.segment).toMatchObject({
       status: "complete",
-      durationMs: 2500,
-      encodedMediaDurationMs: null,
-      encoderFamily: null,
+      driftPpm: -520,
+      driftStdErrPpm: 2,
+      encodedMediaDurationMs: 4_617_578,
+      encoderFamily: "webkit",
     });
-  });
-
-  it("also discards the browser's drift figures when recovery has written a separate source", async () => {
-    // A source stitched from chunk parts may have gaps the browser's capture
-    // did not: its drift figures describe a different timeline.
-    mocks.sourceExists.mockResolvedValue(true);
-
-    await complete({
-      durationMs: 2500,
-      captureStats: {
-        captureWallDurationMs: 2480,
-        driftPpm: -520,
-        driftStdErrPpm: 2,
-        driftSampleCount: 900,
-        driftSpanMs: 2400,
-        driftEndpointPpm: -518,
-        recorderUserAgent: SAFARI_UA,
-      },
-    });
-
-    expect(mocks.segment).toMatchObject({
-      captureWallDurationMs: 2480,
-      recorderUserAgent: SAFARI_UA,
-      driftPpm: null,
-      driftStdErrPpm: null,
-      driftSampleCount: null,
-      driftSpanMs: null,
-      driftEndpointPpm: null,
-    });
-  });
-
-  it("completes the segment when the post-measurement storage check stalls", async () => {
-    vi.useFakeTimers();
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      mocks.sourceExists.mockImplementation(() => new Promise<boolean>(() => {}));
-
-      const pending = complete({ durationMs: 2500 });
-      await vi.advanceTimersByTimeAsync(60_000);
-      const res = await pending;
-
-      expect(res.status).toBe(200);
-      // Whether the measurement still describes the stored file could not be
-      // confirmed, so it is not kept.
-      expect(mocks.segment).toMatchObject({
-        status: "complete",
-        durationMs: 2500,
-        encodedMediaDurationMs: null,
-      });
-      expect(mocks.materializeTrack).toHaveBeenCalledWith("t1");
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("keeps a measurement that was taken from the preserved source itself", async () => {
-    mocks.measureSegmentRecording.mockResolvedValue({
-      encodedMediaDurationMs: 2459,
-      encoderFamily: "chrome",
-      measuredFrom: "source",
-    });
-    mocks.sourceExists.mockResolvedValue(true);
-
-    await complete({ durationMs: 2500 });
-
-    expect(mocks.segment).toMatchObject({ encodedMediaDurationMs: 2459, encoderFamily: "chrome" });
     expect(mocks.segment).not.toHaveProperty("measuredFrom");
+    // No storage round trip stands between the measurement and completion.
+    expect(mocks.sourceExists).not.toHaveBeenCalled();
   });
 
   it("keeps the recorder's figures when recovery completed the segment before the request arrived", async () => {
