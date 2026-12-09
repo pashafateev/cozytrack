@@ -8,7 +8,10 @@ import { resolvePrincipal, verifyRecordingUploadToken } from "@/lib/auth";
 import { materializeTrack } from "@/lib/track-materialization";
 import { recoverInterruptedTrackSegments } from "@/lib/recovery";
 import { UploadRouteDiagnostics } from "@/lib/upload-diagnostics-server";
-import { sanitizeCaptureStats } from "@/lib/capture-stats";
+import {
+  SOURCE_BOUND_FIGURES_CLEARED,
+  sanitizeCaptureStats,
+} from "@/lib/capture-stats";
 import { measureSegmentRecording } from "@/lib/recording-media";
 
 export async function POST(req: NextRequest) {
@@ -46,10 +49,14 @@ async function fillRecorderFigures(
   durationMs: unknown,
   captureStats: ReturnType<typeof sanitizeCaptureStats>,
 ): Promise<void> {
+  // Only what describes the recorder itself. The drift figures describe the
+  // browser's full capture, and a segment recovery completed may have been
+  // built from chunk parts with gaps: they are not offered.
   const fill = Object.fromEntries(
     Object.entries({
       durationMs: typeof durationMs === "number" ? durationMs : null,
-      ...(captureStats ?? {}),
+      captureWallDurationMs: captureStats?.captureWallDurationMs ?? null,
+      recorderUserAgent: captureStats?.recorderUserAgent ?? null,
     }).filter(([, value]) => value !== null && value !== undefined),
   );
   if (Object.keys(fill).length === 0) return;
@@ -63,29 +70,55 @@ async function fillRecorderFigures(
   }
 }
 
+// One existence check; it gets a short deadline of its own.
+const SOURCE_CHECK_TIMEOUT_MS = 3_000;
+
 /**
  * The file was measured at the logical key because no preserved source
- * existed then. If one exists now, recovery wrote it in the meantime, and
+ * existed then. If one exists now, it was written in the meantime, and
  * materialization will build the track from that source rather than from the
- * file that was measured. The measurement is then dropped instead of being
- * left to describe the wrong audio. Best effort, like the measurement itself.
+ * file that was measured. The figures tied to the measured file are then
+ * cleared instead of being left to describe the wrong audio. If the check
+ * fails or stalls, the same is done: the binding could not be confirmed.
+ *
+ * Recovery clears the same figures after it writes a stitched source, so the
+ * two cover both orders: whichever finishes last, the figures do not survive
+ * a source that came from somewhere else.
  */
 async function unbindStaleMeasurement(
   sessionId: string,
   trackId: string,
   segmentId: string,
 ): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stale = true;
   try {
-    if (!(await trackSegmentSourceRecordingExists(sessionId, trackId, segmentId))) {
-      return;
-    }
-    await db.trackSegment.update({
-      where: { id: segmentId },
-      data: { encodedMediaDurationMs: null, encoderFamily: null },
-    });
+    stale = await Promise.race([
+      trackSegmentSourceRecordingExists(sessionId, trackId, segmentId),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`source check exceeded ${SOURCE_CHECK_TIMEOUT_MS} ms`)),
+          SOURCE_CHECK_TIMEOUT_MS,
+        );
+      }),
+    ]);
   } catch (error) {
     console.error(
       `[complete] segment=${segmentId} could not re-check its measurement:`,
+      error,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!stale) return;
+  try {
+    await db.trackSegment.update({
+      where: { id: segmentId },
+      data: SOURCE_BOUND_FIGURES_CLEARED,
+    });
+  } catch (error) {
+    console.error(
+      `[complete] segment=${segmentId} could not clear a stale measurement:`,
       error,
     );
   }

@@ -191,6 +191,25 @@ export class CaptureMeter {
   }
 }
 
+/**
+ * The stored figures that describe one particular file: the browser's own
+ * upload of the segment. The server-measured duration and encoder were read
+ * from it, and the drift fit describes the capture that produced it. When the
+ * segment's audio comes from a different file — a source recovery stitched
+ * from chunk parts, possibly with gaps — none of them apply, and they are
+ * cleared with this. Figures about the recorder itself (capture duration,
+ * user agent) stay.
+ */
+export const SOURCE_BOUND_FIGURES_CLEARED = {
+  encodedMediaDurationMs: null,
+  encoderFamily: null,
+  driftPpm: null,
+  driftStdErrPpm: null,
+  driftSampleCount: null,
+  driftSpanMs: null,
+  driftEndpointPpm: null,
+} as const;
+
 const MAX_CAPTURE_MS = 7 * 24 * 60 * 60 * 1000;
 // Real sample-clock drift is tens to hundreds of ppm. Anything past 5% is a
 // measurement failure, not drift.

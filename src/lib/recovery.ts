@@ -1,3 +1,4 @@
+import { SOURCE_BOUND_FIGURES_CLEARED } from "@/lib/capture-stats";
 import { db } from "@/lib/db";
 import { randomUUID } from "node:crypto";
 import { logServerUploadDiagnostic } from "@/lib/upload-diagnostics-server";
@@ -171,9 +172,15 @@ async function stitchSegmentChunks(input: {
 
   // Keep the segment row in sync so later segment completions don't see it
   // as forever-pending; updateMany tolerates legacy tracks without rows.
+  // The stitched file replaces whatever the browser uploaded, so figures
+  // describing that upload are cleared along with the status change.
   await db.trackSegment.updateMany({
     where: { id: segmentId, trackId },
-    data: { status: "complete", completedAt: new Date() },
+    data: {
+      status: "complete",
+      completedAt: new Date(),
+      ...SOURCE_BOUND_FIGURES_CLEARED,
+    },
   });
 
   const materialized = await materializeTrack(trackId, {
@@ -314,6 +321,15 @@ export async function recoverInterruptedTrackSegments(
           await persistPartial();
         }
         await putObjectBytes(sourceKey, merged.bytes);
+        // From here materialization builds this segment from the stitched
+        // source, not from whatever the browser uploaded. A concurrent
+        // /complete may have stored figures describing that upload; clear
+        // them after the write, so whichever side finishes last, they do not
+        // outlive it. (/complete checks for this source after it writes.)
+        await db.trackSegment.updateMany({
+          where: { id: segment.id },
+          data: SOURCE_BOUND_FIGURES_CLEARED,
+        });
         recoveredBytes = merged.bytes.byteLength;
         sourceReady = true;
       }
