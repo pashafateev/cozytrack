@@ -266,6 +266,39 @@ export async function getObjectBytes(key: string): Promise<Uint8Array> {
   return await body.transformToByteArray();
 }
 
+/**
+ * Reads an inclusive byte range of an object. `totalSize` is the size of the
+ * whole object when the store reports it. Pass the `etag` of an earlier read
+ * as `ifMatch` to fail (HTTP 412) rather than read a replaced object.
+ */
+export async function getObjectRange(
+  key: string,
+  start: number,
+  end: number,
+  ifMatch?: string,
+  abortSignal?: AbortSignal
+): Promise<{ bytes: Uint8Array; totalSize: number | null; etag?: string }> {
+  const response = await s3.send(
+    new GetObjectCommand({
+      Bucket: bucket,
+      Key: key,
+      Range: `bytes=${start}-${end}`,
+      ...(ifMatch ? { IfMatch: ifMatch } : {}),
+    }),
+    { abortSignal }
+  );
+  const body = response.Body;
+  if (!body) {
+    throw new Error(`S3 object ${key} returned empty body`);
+  }
+  const total = /\/(\d+)$/.exec(response.ContentRange ?? "")?.[1];
+  return {
+    bytes: await body.transformToByteArray(),
+    totalSize: total ? Number(total) : null,
+    etag: response.ETag,
+  };
+}
+
 export async function putObjectBytes(
   key: string,
   bytes: Uint8Array

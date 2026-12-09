@@ -278,6 +278,7 @@ import {
   recoverStoppedTakeTracks,
   recoverTrack,
 } from "@/lib/recovery";
+import { putObjectBytes } from "@/lib/s3";
 
 beforeEach(() => {
   trackStore.clear();
@@ -921,6 +922,113 @@ describe("recoverInterruptedTrackSegments", () => {
     expect(result.recoveredSegmentIds).toEqual(["t1"]);
     expect(segmentStore.get("t1")?.status).toBe("complete");
     expect(trackStore.get("t1")?.status).toBe("uploading");
+  });
+
+  it("clears figures measured from the browser's upload when it stitches a source from chunks", async () => {
+    seedTrack({ status: "recording" });
+    // A concurrent /complete has already stored what it measured from the
+    // browser's own upload, and the browser's drift fit.
+    seedSegment({
+      id: "t1",
+      segmentIndex: 0,
+      status: "recording",
+      encodedMediaDurationMs: 4_617_578,
+      encoderFamily: "webkit",
+      driftPpm: -520,
+      driftStdErrPpm: 2,
+      driftSampleCount: 900,
+      driftSpanMs: 4_600_000,
+      driftEndpointPpm: -518,
+      captureWallDurationMs: 4_620_000,
+    } as never);
+    seedSegment({ id: "seg-2", segmentIndex: 1, status: "complete", durationMs: 5000 });
+    putS3("sessions/s1/tracks/t1/0.webm", new Uint8Array([0xaa, 0xaa]));
+
+    await recoverInterruptedTrackSegments("t1", 1);
+
+    // The stitched source is a different file, possibly with gaps: none of
+    // those figures describe it. What the recorder did, they still do.
+    expect(segmentStore.get("t1")).toMatchObject({
+      status: "complete",
+      recoveredFromChunks: true,
+      encodedMediaDurationMs: null,
+      encoderFamily: null,
+      driftPpm: null,
+      driftStdErrPpm: null,
+      driftSampleCount: null,
+      driftSpanMs: null,
+      driftEndpointPpm: null,
+      captureWallDurationMs: 4_620_000,
+    });
+  });
+
+  it("has already cleared upload-bound figures if recovery dies right after writing the stitched file", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    seedTrack({ status: "recording" });
+    seedSegment({
+      id: "t1",
+      segmentIndex: 0,
+      status: "recording",
+      encodedMediaDurationMs: 4_617_578,
+      driftPpm: -520,
+      driftStdErrPpm: 2,
+    } as never);
+    seedSegment({ id: "seg-2", segmentIndex: 1, status: "complete", durationMs: 5000 });
+    putS3("sessions/s1/tracks/t1/0.webm", new Uint8Array([0xaa, 0xaa]));
+    // The stitched file is stored, and then the request dies.
+    vi.mocked(putObjectBytes).mockImplementationOnce(async (key, bytes) => {
+      s3Objects.set(key, bytes);
+      throw new Error("function timed out");
+    });
+
+    await recoverInterruptedTrackSegments("t1", 1).catch(() => undefined);
+
+    // Nothing describing the browser's upload is left to be read against a
+    // file that is no longer that upload.
+    expect(segmentStore.get("t1")).toMatchObject({
+      recoveredFromChunks: true,
+      encodedMediaDurationMs: null,
+      driftPpm: null,
+      driftStdErrPpm: null,
+    });
+  });
+
+  it("withdraws the rebuilt-from-chunks marker when the stitched file was never stored", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    seedTrack({ status: "recording" });
+    seedSegment({ id: "t1", segmentIndex: 0, status: "recording" });
+    seedSegment({ id: "seg-2", segmentIndex: 1, status: "complete", durationMs: 5000 });
+    putS3("sessions/s1/tracks/t1/0.webm", new Uint8Array([0xaa, 0xaa]));
+    // Storage rejects the write: no stitched file exists.
+    vi.mocked(putObjectBytes).mockRejectedValueOnce(new Error("storage unavailable"));
+
+    await recoverInterruptedTrackSegments("t1", 1).catch(() => undefined);
+
+    // The browser can still upload and complete this segment itself, and its
+    // file must not then be reported as rebuilt.
+    expect(
+      (segmentStore.get("t1") as { recoveredFromChunks?: boolean }).recoveredFromChunks,
+    ).toBe(false);
+  });
+
+  it("records that a segment is rebuilt from chunks before the stitched file exists", async () => {
+    seedTrack({ status: "recording" });
+    seedSegment({ id: "t1", segmentIndex: 0, status: "recording" });
+    seedSegment({ id: "seg-2", segmentIndex: 1, status: "complete", durationMs: 5000 });
+    putS3("sessions/s1/tracks/t1/0.webm", new Uint8Array([0xaa, 0xaa]));
+    // Anyone who can read the stitched file must already be able to see the
+    // marker, so the marker has to be written first.
+    let markedWhenWritten: unknown;
+    vi.mocked(putObjectBytes).mockImplementationOnce(async (key, bytes) => {
+      markedWhenWritten = (segmentStore.get("t1") as { recoveredFromChunks?: boolean })
+        ?.recoveredFromChunks;
+      s3Objects.set(key, bytes);
+      s3Timestamps.set(key, new Date());
+    });
+
+    await recoverInterruptedTrackSegments("t1", 1);
+
+    expect(markedWhenWritten).toBe(true);
   });
 
   it("stitches older interrupted chunks into an immutable segment source", async () => {

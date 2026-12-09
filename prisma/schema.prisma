@@ -102,6 +102,37 @@ model TrackSegment {
   durationMs           Int?
   startedAt            DateTime  @default(now())
   completedAt          DateTime?
+  // True once server-side recovery has rebuilt this segment's audio from its
+  // uploaded chunk parts, so it is not (or will not be) the file the browser
+  // uploaded and may have gaps. Recovery sets it before it writes the
+  // stitched file: anything able to read that file can already see this.
+  recoveredFromChunks  Boolean   @default(false)
+  // Capture and drift measurements (issue #142). Measurement only: source
+  // media is never resampled or altered here. All null when not measured,
+  // e.g. for a segment completed by server-side recovery.
+  //
+  // Reported by the recording browser:
+  // performance.now() time from recorder start to stop request.
+  captureWallDurationMs  Int?
+  // Drift of the encoded media timeline against performance.now(), in parts
+  // per million, fitted over the recorder's chunks. Negative = the recording
+  // runs short of real time. driftStdErrPpm is its uncertainty: the fit's
+  // standard error combined with its full disagreement with driftEndpointPpm.
+  // driftSampleCount / driftSpanMs say how many chunks over how much capture
+  // time the fit used. driftEndpointPpm is the independent cross-check: total
+  // media captured against total capture time.
+  driftPpm               Float?
+  driftStdErrPpm         Float?
+  driftSampleCount       Int?
+  driftSpanMs            Int?
+  driftEndpointPpm       Float?
+  recorderUserAgent      String?
+  // Measured by the server from the stored segment file at /complete:
+  // last packet pts + duration, minus the first packet pts.
+  encodedMediaDurationMs Int?
+  // chrome | webkit | firefox | ffmpeg, from the file's muxer tag, falling
+  // back to the recorder user agent.
+  encoderFamily          String?
   createdAt            DateTime  @default(now())
   updatedAt            DateTime  @updatedAt
 

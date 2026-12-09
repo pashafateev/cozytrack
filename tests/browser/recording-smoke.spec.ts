@@ -443,6 +443,31 @@ test("records a host track through the browser and stores a completed WebM", asy
     await assertStoredRecording(sessionId, track);
   });
 
+  await test.step("assert capture stats and server-measured media duration", async () => {
+    const segment = await db.trackSegment.findFirstOrThrow({
+      where: { track: { sessionId, participantName } },
+      select: {
+        captureWallDurationMs: true,
+        encodedMediaDurationMs: true,
+        driftSampleCount: true,
+        recorderUserAgent: true,
+        encoderFamily: true,
+      },
+    });
+
+    // About 2 s were recorded. The server measures the media duration from
+    // the stored file; the browser reports its monotonic capture time.
+    expect(segment.captureWallDurationMs ?? 0).toBeGreaterThan(1_500);
+    expect(segment.encodedMediaDurationMs ?? 0).toBeGreaterThan(1_500);
+    expect(
+      Math.abs(segment.encodedMediaDurationMs! - segment.captureWallDurationMs!),
+    ).toBeLessThan(500);
+    expect(segment.encoderFamily).toBe("chrome");
+    expect(segment.recorderUserAgent).toContain("Chrome");
+    // Too short for a drift figure, but the meter ran: a count, not null.
+    expect(segment.driftSampleCount).not.toBeNull();
+  });
+
   await test.step("finish the recording from the studio UI", async () => {
     await page.getByRole("button", { name: "Finish recording" }).click();
     await expect(page.getByText("Ready for ingest")).toBeVisible({ timeout: 45_000 });

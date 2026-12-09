@@ -104,6 +104,9 @@ function makeHarness(
     timing: [] as Record<string, unknown>[],
   };
   let clock = 1_000;
+  // Deliberately unrelated to `clock`: capture stats must use the monotonic
+  // source, never wall-clock dates.
+  let monotonic = 500_000;
   let trackSeq = 0;
 
   // Mini tracker with the real drain semantics of useUploadProgress:
@@ -263,6 +266,8 @@ function makeHarness(
     },
     generateTrackId: () => `requested-${(trackSeq += 1)}`,
     now: () => clock,
+    monotonicNow: () => monotonic,
+    userAgent: "HarnessAgent/1.0",
     callbacks: {
       onRecoveryBackup: (m) => events.recovery.push(m),
       onBackupError: (message) => events.errors.push(message),
@@ -281,6 +286,9 @@ function makeHarness(
     events,
     advance: (ms: number) => {
       clock += ms;
+    },
+    advanceMonotonic: (ms: number) => {
+      monotonic += ms;
     },
     releaseRecorderStart: () => recorderStartGate.resolve(),
   };
@@ -665,6 +673,7 @@ describe("RecordingLifecycleController stop", () => {
       "token-primary",
       "segment-primary",
       expect.objectContaining({ kind: "final", segmentId: "segment-primary", attemptId: expect.any(String) }),
+      expect.objectContaining({ captureWallDurationMs: expect.any(Number) }),
     );
     const context = (h.uploadApi.completeUpload.mock.calls[0] as unknown[])[5];
     expect((h.uploadApi.getPresignedUploadUrl.mock.calls[0] as unknown[])[6]).toBe(context);
@@ -1024,3 +1033,37 @@ describe("RecordingLifecycleController stop", () => {
     expect(h.tracker.reset).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("RecordingLifecycleController capture stats", () => {
+  it("reports each slot's capture window on the monotonic clock with its completion", async () => {
+    const h = makeHarness();
+    await h.controller.start([primarySpec()], START_OPTS);
+    h.advanceMonotonic(5_000);
+    h.recorders[0].emit(new Blob(["chunk-0"]), 0);
+    h.advanceMonotonic(2_345);
+    // The wall clock jumping (NTP step, sleep) must not leak into the figure.
+    h.advance(3_600_000);
+
+    await h.controller.stop();
+
+    const stats = (h.uploadApi.completeUpload.mock.calls[0] as unknown[])[6];
+    expect(stats).toEqual({
+      captureWallDurationMs: 7_345,
+      driftPpm: null,
+      driftStdErrPpm: null,
+      driftSampleCount: 0,
+      driftSpanMs: 0,
+      driftEndpointPpm: null,
+      recorderUserAgent: "HarnessAgent/1.0",
+    });
+  });
+
+  it("does not attach capture stats when concluding a slot that never recorded", async () => {
+    const h = makeHarness({ failRecorderStartAt: 0 });
+
+    await h.controller.start([primarySpec()], START_OPTS);
+
+    expect(h.uploadApi.completeUpload.mock.calls[0]).toHaveLength(5);
+  });
+});
+

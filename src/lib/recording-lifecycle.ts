@@ -38,6 +38,7 @@ import {
   type StartRecordingBackupInput,
 } from "@/lib/recording-backup";
 import type { DeviceInfo, PresignedUploadTarget, TrackInitInfo } from "@/lib/upload";
+import { CaptureMeter, type CaptureStats } from "@/lib/capture-stats";
 import {
   createUploadDiagnosticContext,
   recordUploadDiagnostic,
@@ -82,6 +83,7 @@ export interface RecordingUploadApi {
     recordingToken?: string,
     segmentId?: string,
     diagnosticContext?: UploadDiagnosticContext,
+    captureStats?: CaptureStats,
   ): Promise<void>;
 }
 
@@ -168,6 +170,13 @@ export interface RecordingLifecycleDeps {
   createRecorder(stream: MediaStream): RecorderLike;
   generateTrackId?(): string;
   now?(): number;
+  /**
+   * Monotonic clock for capture measurement (default performance.now()).
+   * Separate from now(): wall-clock dates can step mid-take.
+   */
+  monotonicNow?(): number;
+  /** Recorder user agent reported with capture stats (default navigator.userAgent). */
+  userAgent?: string;
   callbacks?: RecordingLifecycleCallbacks;
 }
 
@@ -215,6 +224,8 @@ type SlotState = {
   backupId: string | null;
   /** Stamped immediately before recorder.start(). */
   startedAtMs: number;
+  /** Capture duration and drift measurement for this slot (issue #142). */
+  capture: CaptureMeter;
 };
 
 /** Tags a start failure with the pipeline stage that caused it. */
@@ -343,7 +354,10 @@ export class RecordingLifecycleController {
       // Stop every recorder independently — one channel dying mid-stop must
       // not cost the sibling its capture.
       const stopResults = await Promise.allSettled(
-        slots.map((slot) => slot.recorder.stop()),
+        slots.map((slot) => {
+          slot.capture.markStopRequested();
+          return slot.recorder.stop();
+        }),
       );
       const stoppedAtMs = this.now();
       // Recording is done: freeze the progress denominator (the final merged
@@ -453,6 +467,10 @@ export class RecordingLifecycleController {
       uploadToken,
       backupId,
       startedAtMs: 0,
+      capture: new CaptureMeter({
+        now: () => this.monotonicNow(),
+        userAgent: this.userAgent(),
+      }),
     };
     recorder.onChunk((chunk, index) => this.handleChunk(slot, chunk, index));
 
@@ -466,6 +484,7 @@ export class RecordingLifecycleController {
     });
     try {
       await recorder.start(timeSliceMs);
+      slot.capture.markStarted();
     } catch (err) {
       console.error("Failed to start recorder:", err);
       // The presign above already created a server track for this slot, and a
@@ -518,6 +537,7 @@ export class RecordingLifecycleController {
       started.map(async (slot) => {
         let blob: Blob | null = null;
         try {
+          slot.capture.markStopRequested();
           blob = await slot.recorder.stop();
         } catch (stopErr) {
           console.error("Failed to stop partial slot recorder:", stopErr);
@@ -544,6 +564,7 @@ export class RecordingLifecycleController {
 
   private handleChunk(slot: SlotState, chunk: Blob, index: number): void {
     const byteLength = chunk.size;
+    slot.capture.observeChunk(chunk);
     this.deps.tracker.onChunkRecorded(byteLength);
     this.deps.callbacks?.onTiming?.({
       event: "chunk",
@@ -707,6 +728,7 @@ export class RecordingLifecycleController {
         slot.uploadToken,
         slot.segmentId,
         context,
+        await slot.capture.finish(),
       );
       if (slot.backupId) {
         try {
@@ -806,5 +828,14 @@ export class RecordingLifecycleController {
 
   private now(): number {
     return this.deps.now?.() ?? Date.now();
+  }
+
+  private monotonicNow(): number {
+    return this.deps.monotonicNow?.() ?? performance.now();
+  }
+
+  private userAgent(): string | null {
+    if (this.deps.userAgent !== undefined) return this.deps.userAgent;
+    return typeof navigator !== "undefined" ? navigator.userAgent : null;
   }
 }

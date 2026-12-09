@@ -1,0 +1,14 @@
+{
+  "source": "Playwright webkit MediaRecorder, audio/webm;codecs=opus, 700 ms timeslice, about 2.5 s of a 440 Hz tone",
+  "chunkSizes": [
+    4644,
+    4512,
+    4494,
+    2637
+  ],
+  "packetCount": 1004,
+  "firstPacketPtsMs": 0,
+  "lastPacketPtsMs": 2501,
+  "lastPacketDurationMs": 2.5,
+  "decodedSamplesAt48k": 120480
+}
