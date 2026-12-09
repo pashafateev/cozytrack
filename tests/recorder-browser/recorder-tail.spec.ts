@@ -66,6 +66,7 @@ function decodedDurationMs(file: Buffer): Promise<number> {
 
 test("final recording covers the capture wherever stop lands in the timeslice", async ({
   page,
+  browserName,
 }) => {
   const moduleSource = await recorderModuleSource();
   await page.route(`${ORIGIN}/**`, async (route) => {
@@ -87,7 +88,15 @@ test("final recording covers the capture wherever stop lands in the timeslice", 
       (MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ||
         MediaRecorder.isTypeSupported("audio/webm")),
   );
-  test.skip(!supported, "This browser build cannot record WebM audio with MediaRecorder");
+  // Playwright's Linux WebKit build cannot record WebM, and that is the only
+  // combination allowed to skip. Anywhere else a missing recorder must fail:
+  // a silent skip on macOS would leave the Safari engine, where issue #216
+  // was found, unverified while CI stays green.
+  test.skip(
+    !supported && browserName === "webkit" && process.platform === "linux",
+    "Playwright's Linux WebKit cannot record WebM audio with MediaRecorder",
+  );
+  expect(supported, "this browser must record WebM audio with MediaRecorder").toBe(true);
 
   // All stop points record the same synthetic tone at once, each through its
   // own recorder, started from a real click so the audio context may run.
