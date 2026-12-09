@@ -40,19 +40,19 @@ describe("measureStoredWebm", () => {
     const file = fixtureBytes("chromium");
     const { readRange, reads } = rangeReaderOver(file);
 
-    // Shrunk windows make the 7.8 kB fixture "large": the last cluster starts
-    // at byte 6889, inside a 1500-byte tail.
+    // Shrunk windows make the 7.8 kB fixture "large": its last two clusters
+    // start at bytes 4641 and 6889, both inside a 3300-byte tail.
     const timeline = await measureStoredWebm("key", {
       readRange,
       headBytes: 600,
-      tailBytes: 1500,
+      tailBytes: 3300,
     });
 
     expect(timeline?.mediaEndMs).toBe(2459);
     expect(timeline?.writingApp).toBe("Chrome");
     expect(reads).toEqual([
       [0, 599],
-      [file.length - 1500, file.length - 1],
+      [file.length - 3300, file.length - 1],
     ]);
   });
 
@@ -104,7 +104,7 @@ describe("measureStoredWebm", () => {
       return { bytes: file.slice(start, end + 1), totalSize: file.length, etag: '"v1"' };
     };
 
-    await measureStoredWebm("key", { readRange, headBytes: 600, tailBytes: 1500 });
+    await measureStoredWebm("key", { readRange, headBytes: 600, tailBytes: 3300 });
 
     expect(seen).toEqual([undefined, '"v1"']);
   });

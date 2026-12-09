@@ -25,12 +25,13 @@ function fixture(name: string): Fixture {
   };
 }
 
-// tailLengths: tail sizes that reach back past a Cluster start. Chromium
-// starts a cluster per recorder chunk (the last at byte 6889 of 7835); WebKit
-// wrote this short take as one cluster starting at byte 146 of 16287.
+// tailLengths: tail sizes that hold at least two Cluster starts, which the
+// head-and-tail measurement needs to cross-check itself. Chromium starts a
+// cluster per recorder chunk (at bytes 146, 2393, 4641 and 6889 of 7835).
+// WebKit wrote this short take as one cluster, so no tail qualifies.
 const cases = [
-  { name: "chromium", writingApp: "Chrome", tailLengths: [1500, 3000, 7000] },
-  { name: "webkit", writingApp: "WebKit", tailLengths: [16141, 16200] },
+  { name: "chromium", writingApp: "Chrome", tailLengths: [3300, 5500, 7000] },
+  { name: "webkit", writingApp: "WebKit", tailLengths: [] },
 ] as const;
 
 describe("opusPacketDurationMs", () => {
@@ -101,6 +102,51 @@ describe.each(cases)("WebM timeline of a real $name recording", ({ name, writing
       expect(timeline?.firstPacketPtsMs).toBe(0);
       expect(timeline?.writingApp).toBe(writingApp);
     }
+  });
+});
+
+describe("head-and-tail cross-check", () => {
+  it("declines when the tail holds only one cluster start to go on", () => {
+    const chromium = fixture("chromium");
+    expect(
+      measureWebmTimelineFromEnds(
+        chromium.bytes.subarray(0, 600),
+        chromium.bytes.subarray(chromium.bytes.length - 1500),
+      ),
+    ).toBeNull();
+    const webkit = fixture("webkit");
+    expect(
+      measureWebmTimelineFromEnds(
+        webkit.bytes.subarray(0, 600),
+        webkit.bytes.subarray(webkit.bytes.length - 16200),
+      ),
+    ).toBeNull();
+  });
+
+  it("does not trust a parseable cluster signature that sits inside a packet", () => {
+    const EBML = [0x1a, 0x45, 0xdf, 0xa3, 0x80];
+    const SEGMENT = [0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    const CLUSTER = [0x1f, 0x43, 0xb6, 0x75, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    const simpleBlock = (ms: number) => [0xa3, 0x85, 0x81, 0x00, ms, 0x80, 0xf8];
+    // Audio bytes that happen to read as: a cluster start, a timestamp of
+    // 127 ms and one whole block — ending exactly where the packet ends.
+    const lookalike = [...CLUSTER, 0xe7, 0x81, 0x7f, ...simpleBlock(5)];
+    const packet = [0xa3, 0x80 | (5 + lookalike.length), 0x81, 0x00, 10, 0x80, 0xf8, ...lookalike];
+    const file = new Uint8Array([
+      ...EBML, ...SEGMENT, ...CLUSTER, 0xe7, 0x81, 0x00,
+      ...simpleBlock(0),
+      ...packet,
+      ...simpleBlock(20),
+    ]);
+    // The truth, reading the file in order: the last packet starts at 20 ms.
+    expect(measureWebmTimeline(file).lastPacketPtsMs).toBe(20);
+
+    // A tail that begins at the lookalike parses cleanly to the end of the
+    // file and would put the last packet at 127 + 20 ms.
+    const tailStart = file.length - (lookalike.length + simpleBlock(20).length);
+    expect(
+      measureWebmTimelineFromEnds(file.subarray(0, 40), file.subarray(tailStart)),
+    ).toBeNull();
   });
 });
 

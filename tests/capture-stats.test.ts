@@ -54,14 +54,18 @@ describe("CaptureMeter", () => {
         time.set(10_000 + mediaEnds[index]! / (1 - 520e-6) + 35);
         meter.observeChunk(new Blob([chunk as BlobPart]));
       }
-      time.set(10_000 + 2600);
+      // Stop at the instant the last of the media was captured, so the total
+      // media agrees with the fit.
+      const stopAt = mediaEnds.at(-1)! / (1 - 520e-6);
+      time.set(10_000 + stopAt);
       meter.markStopRequested();
       const stats = await meter.finish();
 
       expect(stats.driftSampleCount).toBe(chunks.length);
       expect(stats.driftPpm).toBeCloseTo(-520, 3);
+      expect(stats.driftEndpointPpm).toBeCloseTo(-520, 3);
       expect(stats.driftStdErrPpm).toBeLessThan(0.01);
-      expect(stats.captureWallDurationMs).toBe(2600);
+      expect(stats.captureWallDurationMs).toBe(Math.round(stopAt));
       expect(stats.recorderUserAgent).toBe("TestAgent/1.0");
     },
   );
@@ -96,6 +100,29 @@ describe("CaptureMeter", () => {
     expect(stats.driftStdErrPpm!).toBeGreaterThan(300);
   });
 
+  it("is not confident when a small, steady delivery delay fakes drift on a short take", async () => {
+    // 60 s, drift-free, but each 5 s chunk arrives 5 ms later than the last.
+    // The fit sees a clean -1000 ppm line. The total media says 0. The gap is
+    // well inside what start/stop latency could explain on a take this short,
+    // which is exactly why it must count against the fit in full.
+    const time = clock();
+    const meter = new CaptureMeter({ now: time.now });
+    meter.markStarted();
+    for (let index = 1; index <= 12; index += 1) {
+      time.set(10_000 + index * 5000 + index * 5);
+      meter.observeMediaTime(index * 5000);
+    }
+    time.set(10_000 + 60_060);
+    meter.markStopRequested();
+    meter.observeMediaTime(60_060);
+    const stats = await meter.finish();
+
+    expect(stats.driftPpm).toBeCloseTo(-1000, -1);
+    expect(Math.abs(stats.driftEndpointPpm!)).toBeLessThan(5);
+    // A consumer gating on driftPpm against its uncertainty must not correct.
+    expect(stats.driftStdErrPpm!).toBeGreaterThan(Math.abs(stats.driftPpm!) * 0.9);
+  });
+
   it("keeps a real drift confident when the total media captured agrees with the fit", async () => {
     const time = clock();
     const meter = new CaptureMeter({ now: time.now });
@@ -114,7 +141,8 @@ describe("CaptureMeter", () => {
 
     expect(stats.driftPpm).toBeCloseTo(-520, 0);
     expect(Math.abs(stats.driftEndpointPpm! - -520)).toBeLessThan(15);
-    expect(stats.driftStdErrPpm!).toBeLessThan(5);
+    // Confident: the uncertainty is a few percent of the drift itself.
+    expect(stats.driftStdErrPpm!).toBeLessThan(15);
   });
 
   it("measures the endpoint check over the first-to-last packet span, not from zero", async () => {
