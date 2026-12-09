@@ -177,7 +177,9 @@ async function stitchSegmentChunks(input: {
     where: { id: segmentId, trackId },
     data: { recoveredFromChunks: true, ...SOURCE_BOUND_FIGURES_CLEARED },
   });
-  await putObjectBytes(recordingKey, merged.bytes);
+  await putStitchedFile(recordingKey, merged.bytes, segmentId, () =>
+    trackSegmentRecordingExists(sessionId, trackId, segmentId),
+  );
 
   // Keep the segment row in sync so later segment completions don't see it
   // as forever-pending; updateMany tolerates legacy tracks without rows.
@@ -227,6 +229,47 @@ export interface InterruptedTrackSegmentRecoveryResult {
 // that older attempts for the same participant are no longer active. Recover
 // any chunk-backed older attempts into immutable per-segment sources before
 // the caller materializes the logical track once.
+/**
+ * Writes a file stitched from chunk parts. The segment has already been
+ * marked `recoveredFromChunks`. If the write fails and no file was stored,
+ * the marker is withdrawn: the browser may still upload and complete the
+ * segment itself, and its intact file must not then be reported as rebuilt.
+ * If the store cannot say, or a file is there, the marker stays — a write can
+ * report failure after succeeding, and a stitched file must never be read as
+ * the browser's own.
+ */
+async function putStitchedFile(
+  key: string,
+  bytes: Uint8Array,
+  segmentId: string,
+  stored: () => Promise<boolean>,
+): Promise<void> {
+  try {
+    await putObjectBytes(key, bytes);
+  } catch (error) {
+    let fileStored = true;
+    try {
+      fileStored = await stored();
+    } catch {
+      // Unknown: keep the marker.
+    }
+    if (!fileStored) {
+      try {
+        await db.trackSegment.updateMany({
+          where: { id: segmentId },
+          data: { recoveredFromChunks: false },
+        });
+      } catch (resetError) {
+        console.error(
+          `[recovery] segment=${segmentId} could not withdraw its rebuilt marker:`,
+          resetError,
+        );
+      }
+    }
+    throw error;
+  }
+}
+
 export async function recoverInterruptedTrackSegments(
   trackId: string,
   beforeSegmentIndex: number,
@@ -332,7 +375,9 @@ export async function recoverInterruptedTrackSegments(
           where: { id: segment.id },
           data: { recoveredFromChunks: true, ...SOURCE_BOUND_FIGURES_CLEARED },
         });
-        await putObjectBytes(sourceKey, merged.bytes);
+        await putStitchedFile(sourceKey, merged.bytes, segment.id, () =>
+          trackSegmentSourceRecordingExists(track.sessionId, trackId, segment.id),
+        );
         recoveredBytes = merged.bytes.byteLength;
         sourceReady = true;
       }

@@ -340,9 +340,16 @@ export class WebmTimelineReader {
   }
 
   private readBlock(payload: Uint8Array): void {
-    if (this.clusterTimestamp === null || payload.length === 0) return;
-    const trackLength = vintLength(payload[0]!);
-    if (trackLength === 0 || payload.length < trackLength + 3) return;
+    // A block must at least hold its own header: track number, a 16-bit
+    // timestamp and flags. One that does not is not a recording that merely
+    // ends early; the stream is malformed, and what came before it must not
+    // be reported as the whole.
+    const trackLength = payload.length > 0 ? vintLength(payload[0]!) : 0;
+    if (trackLength === 0 || payload.length < trackLength + 3) {
+      this.failed = true;
+      return;
+    }
+    if (this.clusterTimestamp === null) return;
     const high = payload[trackLength]!;
     const low = payload[trackLength + 1]!;
     const relative = ((high << 8) | low) << 16 >> 16; // signed 16-bit
