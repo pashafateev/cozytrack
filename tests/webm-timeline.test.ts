@@ -226,6 +226,25 @@ describe("malformed container boundaries", () => {
   });
 });
 
+describe("container nesting", () => {
+  it("gives up on containers nested deeper than any real file, across many reads", () => {
+    // Real files nest the containers this reader enters three deep at most.
+    // A crafted file can open sized containers without end; each one would
+    // otherwise be remembered until the stream is over.
+    const nested = [0xa0, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff];
+    const reader = new WebmTimelineReader();
+    reader.push(new Uint8Array([...EBML_HEADER, ...SEGMENT_UNKNOWN]));
+    let pushes = 0;
+    while (!reader.invalid && pushes < 1000) {
+      reader.push(new Uint8Array(nested));
+      pushes += 1;
+    }
+
+    expect(reader.invalid).toBe(true);
+    expect(pushes).toBeLessThanOrEqual(16);
+  });
+});
+
 describe("tail search cost", () => {
   it("stops after a bounded amount of parsing when many cluster candidates fail late", () => {
     const head = new Uint8Array([

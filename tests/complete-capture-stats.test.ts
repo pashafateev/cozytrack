@@ -29,8 +29,11 @@ vi.mock("@/lib/db", () => ({
           typeof status === "string"
             ? mocks.segment?.status !== status
             : (status?.notIn?.includes(mocks.segment?.status as string) ?? false);
-        const durationMismatch =
-          "durationMs" in where && (mocks.segment?.durationMs ?? null) !== where.durationMs;
+        // Any other filter is an equality on a column (absent reads as null).
+        const durationMismatch = Object.entries(where).some(
+          ([key, value]) =>
+            key !== "id" && key !== "status" && (mocks.segment?.[key] ?? null) !== value,
+        );
         if (mismatch || durationMismatch) {
           throw Object.assign(new Error("Record to update not found"), { code: "P2025" });
         }
@@ -234,6 +237,33 @@ describe("POST /api/upload/complete capture stats", () => {
       captureWallDurationMs: 2480,
       encodedMediaDurationMs: 2459,
       encoderFamily: "chrome",
+    });
+  });
+
+  it("does not erase stats a concurrent request saved without a duration", async () => {
+    mocks.measureSegmentRecording.mockImplementation(async () => {
+      // Another request from the recorder completed the segment meanwhile. It
+      // carried capture stats but no duration.
+      mocks.segment = {
+        ...mocks.segment,
+        status: "complete",
+        durationMs: null,
+        captureWallDurationMs: 2480,
+        driftSampleCount: 3,
+        recorderUserAgent: SAFARI_UA,
+      };
+      return { encodedMediaDurationMs: 2459, encoderFamily: "chrome" };
+    });
+
+    // This request has a duration but only an empty stats report.
+    const res = await complete({ durationMs: 2500, captureStats: {} });
+
+    expect(res.status).toBe(200);
+    expect(mocks.segment).toMatchObject({
+      durationMs: null,
+      captureWallDurationMs: 2480,
+      driftSampleCount: 3,
+      recorderUserAgent: SAFARI_UA,
     });
   });
 
