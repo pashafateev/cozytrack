@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   segment: null as Row | null,
   measureSegmentRecording: vi.fn(),
   materializeTrack: vi.fn(),
+  sourceExists: vi.fn(async () => false),
 }));
 
 vi.mock("@/lib/db", () => ({
@@ -52,6 +53,7 @@ vi.mock("@/lib/auth", () => ({
 
 vi.mock("@/lib/s3", () => ({
   deleteTrackSegmentChunks: vi.fn(async () => undefined),
+  trackSegmentSourceRecordingExists: mocks.sourceExists,
 }));
 
 vi.mock("@/lib/track-materialization", () => ({
@@ -91,7 +93,9 @@ beforeEach(() => {
   mocks.measureSegmentRecording.mockResolvedValue({
     encodedMediaDurationMs: 4_617_578,
     encoderFamily: "webkit",
+    measuredFrom: "logical",
   });
+  mocks.sourceExists.mockResolvedValue(false);
 });
 
 describe("POST /api/upload/complete capture stats", () => {
@@ -333,6 +337,57 @@ describe("POST /api/upload/complete capture stats", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("discards a measurement of the logical file once recovery has written a separate source", async () => {
+    // Recovery stitched a source from chunk parts after the logical file was
+    // measured, and this request still won the status update. Materialization
+    // will use that source, so the measurement no longer describes the
+    // segment's audio.
+    mocks.sourceExists.mockResolvedValue(true);
+
+    const res = await complete({ durationMs: 2500 });
+
+    expect(res.status).toBe(200);
+    expect(mocks.segment).toMatchObject({
+      status: "complete",
+      durationMs: 2500,
+      encodedMediaDurationMs: null,
+      encoderFamily: null,
+    });
+  });
+
+  it("keeps a measurement that was taken from the preserved source itself", async () => {
+    mocks.measureSegmentRecording.mockResolvedValue({
+      encodedMediaDurationMs: 2459,
+      encoderFamily: "chrome",
+      measuredFrom: "source",
+    });
+    mocks.sourceExists.mockResolvedValue(true);
+
+    await complete({ durationMs: 2500 });
+
+    expect(mocks.segment).toMatchObject({ encodedMediaDurationMs: 2459, encoderFamily: "chrome" });
+    expect(mocks.segment).not.toHaveProperty("measuredFrom");
+  });
+
+  it("keeps the recorder's figures when recovery completed the segment before the request arrived", async () => {
+    // Recovery got there first: complete, with no duration or capture stats.
+    mocks.segment = { ...mocks.segment, status: "complete", completedAt: new Date(0) };
+
+    const res = await complete({
+      durationMs: 2500,
+      captureStats: { captureWallDurationMs: 2480, driftSampleCount: 0 },
+    });
+
+    expect(res.status).toBe(200);
+    expect(mocks.segment).toMatchObject({
+      status: "complete",
+      completedAt: new Date(0),
+      durationMs: 2500,
+      captureWallDurationMs: 2480,
+    });
+    expect(mocks.measureSegmentRecording).not.toHaveBeenCalled();
   });
 
   it("does not re-measure a segment that was already complete", async () => {
