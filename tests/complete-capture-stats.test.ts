@@ -21,7 +21,13 @@ vi.mock("@/lib/db", () => ({
     trackSegment: {
       findUnique: vi.fn(async () => (mocks.segment ? { ...mocks.segment } : null)),
       findMany: vi.fn(async () => (mocks.segment ? [{ ...mocks.segment }] : [])),
-      update: vi.fn(async ({ data }: { data: Row }) => {
+      update: vi.fn(async ({ where, data }: { where: Row; data: Row }) => {
+        // Mirror Prisma: a filter beside the id that no longer matches means
+        // "record to update not found".
+        const excluded = (where.status as { notIn?: string[] } | undefined)?.notIn;
+        if (excluded?.includes(mocks.segment?.status as string)) {
+          throw Object.assign(new Error("Record to update not found"), { code: "P2025" });
+        }
         mocks.segment = { ...mocks.segment, ...data };
         return { ...mocks.segment };
       }),
@@ -177,6 +183,35 @@ describe("POST /api/upload/complete capture stats", () => {
 
     expect(res.status).toBe(200);
     expect(mocks.segment).toMatchObject({ status: "complete", durationMs: 2500 });
+    expect(mocks.materializeTrack).toHaveBeenCalledWith("t1");
+  });
+
+  it("does not complete a segment that recovery failed while it was being measured", async () => {
+    mocks.measureSegmentRecording.mockImplementation(async () => {
+      // Recovery marks the segment terminal while storage is being read.
+      mocks.segment = { ...mocks.segment, status: "failed" };
+      return { encodedMediaDurationMs: 2459, encoderFamily: "chrome" };
+    });
+
+    const res = await complete({ durationMs: 2500 });
+
+    expect(res.status).toBe(409);
+    expect(mocks.segment).toMatchObject({ status: "failed" });
+    expect(mocks.segment).not.toHaveProperty("encodedMediaDurationMs");
+    expect(mocks.materializeTrack).not.toHaveBeenCalled();
+  });
+
+  it("carries on when a concurrent request completed the segment during measurement", async () => {
+    mocks.measureSegmentRecording.mockImplementation(async () => {
+      mocks.segment = { ...mocks.segment, status: "complete", durationMs: 2400 };
+      return { encodedMediaDurationMs: 2459, encoderFamily: "chrome" };
+    });
+
+    const res = await complete({ durationMs: 2500 });
+
+    expect(res.status).toBe(200);
+    // The first completion's figures stand.
+    expect(mocks.segment).toMatchObject({ status: "complete", durationMs: 2400 });
     expect(mocks.materializeTrack).toHaveBeenCalledWith("t1");
   });
 

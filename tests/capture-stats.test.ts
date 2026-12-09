@@ -107,6 +107,29 @@ describe("CaptureMeter", () => {
     expect(stats.driftPpm).toBeCloseTo(0, 3);
   });
 
+  it("does not count a chunk that completes no new packet as a drift sample", async () => {
+    const chunks = fixtureChunks("chromium");
+    const mediaEnds = mediaEndAfterEachChunk(chunks);
+    const time = clock();
+    const meter = new CaptureMeter({ now: time.now });
+    meter.markStarted();
+    time.set(10_000 + mediaEnds[0]!);
+    meter.observeChunk(new Blob([chunks[0] as BlobPart]));
+    // The recorder hands over the first few bytes of the next block on their
+    // own, much later: no packet completes, so the media clock has not moved
+    // and this arrival says nothing about it.
+    time.set(10_000 + mediaEnds[0]! + 400);
+    meter.observeChunk(new Blob([chunks[1]!.slice(0, 5) as BlobPart]));
+    time.set(10_000 + mediaEnds[1]!);
+    meter.observeChunk(new Blob([chunks[1]!.slice(5) as BlobPart]));
+    time.set(10_000 + mediaEnds[2]!);
+    meter.observeChunk(new Blob([chunks[2] as BlobPart]));
+    const stats = await meter.finish();
+
+    expect(stats.driftSampleCount).toBe(3);
+    expect(stats.driftPpm).toBeCloseTo(0, 3);
+  });
+
   it("still reports the capture duration when chunks are not parseable WebM", async () => {
     const time = clock();
     const meter = new CaptureMeter({ now: time.now });

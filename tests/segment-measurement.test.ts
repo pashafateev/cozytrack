@@ -74,6 +74,32 @@ describe("measureSegmentRecording", () => {
     });
   });
 
+  it("reports no duration when the file's timestamps are implausibly large", async () => {
+    // A hand-built WebM: one packet at 0 and one at 2^40 ms (about 35 years).
+    // Such a value would overflow the 32-bit duration column and fail the
+    // segment update, taking the completion down with it.
+    const block = [0xa3, 0x85, 0x81, 0x00, 0x00, 0x80, 0xf8];
+    const cluster = (timestamp: number[]) => [
+      0x1f, 0x43, 0xb6, 0x75, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xe7, 0x80 | timestamp.length, ...timestamp,
+      ...block,
+    ];
+    mocks.objects.set(
+      "logical/s/t/t",
+      new Uint8Array([
+        0x1a, 0x45, 0xdf, 0xa3, 0x80,
+        0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ...cluster([0x00]),
+        ...cluster([0x01, 0x00, 0x00, 0x00, 0x00, 0x00]),
+      ]),
+    );
+    mocks.sourceExists.mockResolvedValue(false);
+
+    const measured = await measureSegmentRecording("s", "t", "t", null);
+
+    expect(measured.encodedMediaDurationMs).toBeNull();
+  });
+
   it("reports nothing for a segment with no stored file", async () => {
     mocks.sourceExists.mockResolvedValue(false);
 
