@@ -236,31 +236,53 @@ describe("POST /api/upload/complete capture stats", () => {
     expect(mocks.materializeTrack).not.toHaveBeenCalled();
   });
 
-  it("keeps the recorder's figures when recovery completes the segment during measurement", async () => {
+  it("keeps the full report when recovery completes an intact upload during measurement", async () => {
     mocks.measureSegmentRecording.mockImplementation(async () => {
-      // A newer segment's completion recovers this one meanwhile. Recovery
-      // knows neither the duration nor the capture stats, and it may rebuild
-      // the stored file from chunk parts.
+      // A newer segment's completion recovers this one meanwhile, from the
+      // browser's own stored file: complete, not marked as rebuilt, and with
+      // no duration or capture stats.
       mocks.segment = { ...mocks.segment, status: "complete", completedAt: new Date(0) };
-      return { encodedMediaDurationMs: 2459, encoderFamily: "chrome" };
+      return { encodedMediaDurationMs: 2459, encoderFamily: "chrome", measuredFrom: "logical" };
     });
 
-    const res = await complete({
-      durationMs: 2500,
-      captureStats: { captureWallDurationMs: 2480, driftSampleCount: 0 },
-    });
+    const res = await complete({ durationMs: 2500, captureStats: FULL_STATS });
 
     expect(res.status).toBe(200);
+    // The file is the browser's upload, so everything measured about it holds.
     expect(mocks.segment).toMatchObject({
       status: "complete",
       completedAt: new Date(0),
       durationMs: 2500,
       captureWallDurationMs: 2480,
+      driftPpm: -520,
+      driftStdErrPpm: 2,
+      encodedMediaDurationMs: 2459,
+      encoderFamily: "chrome",
     });
-    // The file was measured before recovery ran, and recovery may have
-    // replaced it: that measurement no longer describes the stored segment.
-    expect(mocks.segment).not.toHaveProperty("encodedMediaDurationMs");
-    expect(mocks.segment).not.toHaveProperty("encoderFamily");
+  });
+
+  it("keeps only the recorder's own figures when recovery rebuilds and completes the segment during measurement", async () => {
+    mocks.measureSegmentRecording.mockImplementation(async () => {
+      mocks.segment = {
+        ...mocks.segment,
+        status: "complete",
+        recoveredFromChunks: true,
+        completedAt: new Date(0),
+      };
+      return { encodedMediaDurationMs: 1900, encoderFamily: "chrome", measuredFrom: "source" };
+    });
+
+    const res = await complete({ durationMs: 2500, captureStats: FULL_STATS });
+
+    expect(res.status).toBe(200);
+    expect(mocks.segment).toMatchObject({
+      durationMs: 2500,
+      captureWallDurationMs: 2480,
+      recorderUserAgent: SAFARI_UA,
+    });
+    for (const field of ["driftPpm", "driftStdErrPpm", "encodedMediaDurationMs", "encoderFamily"]) {
+      expect(mocks.segment).not.toHaveProperty(field);
+    }
   });
 
   it("does not erase stats a concurrent request saved without a duration", async () => {
@@ -418,51 +440,50 @@ describe("POST /api/upload/complete capture stats", () => {
     expect(mocks.sourceExists).not.toHaveBeenCalled();
   });
 
-  it("keeps the recorder's figures when recovery completed the segment before the request arrived", async () => {
-    // Recovery got there first: complete, with no duration or capture stats.
+  it("keeps the full report when recovery completed an intact upload before the request arrived", async () => {
+    // Recovery found the browser's stored file and completed the segment from
+    // it: complete, not marked as rebuilt, no duration or capture stats. The
+    // browser's own completion arrives afterwards, e.g. after a reconnect.
     mocks.segment = { ...mocks.segment, status: "complete", completedAt: new Date(0) };
 
-    const res = await complete({
-      durationMs: 2500,
-      captureStats: { captureWallDurationMs: 2480, driftSampleCount: 0 },
-    });
+    const res = await complete({ durationMs: 2500, captureStats: FULL_STATS });
 
     expect(res.status).toBe(200);
+    // This is the report the feature exists for: it must not be thrown away.
     expect(mocks.segment).toMatchObject({
       status: "complete",
       completedAt: new Date(0),
       durationMs: 2500,
       captureWallDurationMs: 2480,
+      driftPpm: -520,
+      driftStdErrPpm: 2,
+      driftSampleCount: 900,
+      driftEndpointPpm: -518,
+      recorderUserAgent: SAFARI_UA,
+      encodedMediaDurationMs: 4_617_578,
+      encoderFamily: "webkit",
     });
-    expect(mocks.measureSegmentRecording).not.toHaveBeenCalled();
   });
 
-  it("does not attach the browser's drift figures to a segment recovery completed", async () => {
-    // Recovery may have built the segment from chunk parts with gaps. The
+  it("does not attach the browser's drift figures to a segment recovery rebuilt from chunks", async () => {
+    // Recovery built the segment from chunk parts, possibly with gaps. The
     // browser's drift fit describes its own full capture, not that file.
-    mocks.segment = { ...mocks.segment, status: "complete" };
+    mocks.segment = { ...mocks.segment, status: "complete", recoveredFromChunks: true };
 
-    await complete({
-      durationMs: 2500,
-      captureStats: {
-        captureWallDurationMs: 2480,
-        driftPpm: -520,
-        driftStdErrPpm: 2,
-        driftSampleCount: 900,
-        driftSpanMs: 2400,
-        driftEndpointPpm: -518,
-        recorderUserAgent: SAFARI_UA,
-      },
-    });
+    await complete({ durationMs: 2500, captureStats: FULL_STATS });
 
     expect(mocks.segment).toMatchObject({
       durationMs: 2500,
       captureWallDurationMs: 2480,
       recorderUserAgent: SAFARI_UA,
     });
-    for (const field of ["driftPpm", "driftStdErrPpm", "driftSampleCount", "driftSpanMs", "driftEndpointPpm"]) {
+    for (const field of [
+      "driftPpm", "driftStdErrPpm", "driftSampleCount", "driftSpanMs", "driftEndpointPpm",
+      "encodedMediaDurationMs", "encoderFamily",
+    ]) {
       expect(mocks.segment).not.toHaveProperty(field);
     }
+    expect(mocks.measureSegmentRecording).not.toHaveBeenCalled();
   });
 
   it("does not re-measure a segment that was already complete", async () => {
