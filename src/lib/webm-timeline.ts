@@ -66,6 +66,7 @@ const MAX_OPEN_CONTAINERS = 8;
 // A genuine cluster start parses the rest of the tail once; this leaves room
 // for a few false candidates before it.
 const TAIL_PARSE_BUDGET_FACTOR = 4;
+const CANDIDATE_OVERHEAD_BYTES = 64;
 
 const OPUS_FRAME_MS = [
   // SILK-only: NB, MB, WB
@@ -96,6 +97,11 @@ type ReaderOptions = {
   resumeAtCluster?: boolean;
   timestampScaleNs?: number;
   codecId?: string | null;
+  /**
+   * The reader will be given exactly one buffer. An incomplete element at its
+   * end is then not copied aside for a later push that will never come.
+   */
+  oneShot?: boolean;
 };
 
 function vintLength(firstByte: number): number {
@@ -127,6 +133,7 @@ export class WebmTimelineReader {
   // Ends of the sized containers currently open, innermost last. No element
   // may run past the end of the container it sits in.
   private openEnds: number[] = [];
+  private copied = 0;
   private started: boolean;
   private timestampScaleNs: number;
   private clusterTimestamp: number | null = null;
@@ -165,6 +172,11 @@ export class WebmTimelineReader {
    */
   get declaredEndOffset(): number {
     return this.declaredEnd;
+  }
+
+  /** Bytes copied aside while waiting for the rest of an element. */
+  get copiedBytes(): number {
+    return this.copied;
   }
 
   /** Bytes consumed so far: a measure of parsing work done. */
@@ -260,8 +272,14 @@ export class WebmTimelineReader {
       }
     }
     this.offset += pos;
+    if (this.options.oneShot) {
+      // A view is enough to tell whether anything was left over.
+      this.pending = buffer.subarray(pos);
+      return;
+    }
     // Copy so a large input buffer is not kept alive by a few leftover bytes.
     this.pending = buffer.slice(pos);
+    this.copied += this.pending.length;
   }
 
   snapshot(): WebmTimeline {
@@ -357,8 +375,10 @@ export function measureWebmTimeline(file: Uint8Array): WebmTimeline {
  * The four Cluster ID bytes can occur many times in a crafted tail, each one
  * a candidate that may parse a long way before failing. Total parsing across
  * candidates is capped at a few times the tail's length, so the search stays
- * linear; past the cap it gives up and returns null. `cost`, when given,
- * receives the bytes parsed.
+ * linear; past the cap it gives up and returns null. Each candidate is read
+ * in one shot, so one that stops at an incomplete element costs only what it
+ * consumed, not a copy of the rest of the tail. `cost`, when given, receives
+ * the bytes parsed and copied.
  *
  * The tail is validated on its own, so it cannot see that a sized Segment in
  * the head declared more than the file holds — whole trailing clusters lost.
@@ -367,7 +387,10 @@ export function measureWebmTimeline(file: Uint8Array): WebmTimeline {
 export function measureWebmTimelineFromEnds(
   head: Uint8Array,
   tail: Uint8Array,
-  options: { fileSize?: number; cost?: { parsedBytes: number } } = {},
+  options: {
+    fileSize?: number;
+    cost?: { parsedBytes: number; copiedBytes: number };
+  } = {},
 ): WebmTimeline | null {
   const { fileSize, cost } = options;
   const headReader = new WebmTimelineReader();
@@ -390,12 +413,18 @@ export function measureWebmTimelineFromEnds(
     }
     const tailReader = new WebmTimelineReader({
       resumeAtCluster: true,
+      oneShot: true,
       timestampScaleNs: headReader.scaleNs,
       codecId: start.codecId,
     });
     tailReader.push(tail.subarray(i));
-    budget -= tailReader.consumedBytes;
-    if (cost) cost.parsedBytes += tailReader.consumedBytes;
+    // Every candidate costs something, however little it consumed, so the
+    // number of candidates tried is bounded too.
+    budget -= tailReader.consumedBytes + CANDIDATE_OVERHEAD_BYTES;
+    if (cost) {
+      cost.parsedBytes += tailReader.consumedBytes;
+      cost.copiedBytes += tailReader.copiedBytes;
+    }
     const end = tailReader.snapshot();
     // The four ID bytes can also occur by chance inside audio data; a real
     // cluster start is one the rest of the file parses from without leftovers.

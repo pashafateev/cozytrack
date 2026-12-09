@@ -15,6 +15,21 @@ export async function POST(req: NextRequest) {
   return response;
 }
 
+// Every column a completion can write besides status and completedAt. A row
+// with all of them empty was completed by recovery, not by a recorder request.
+const RECORDER_FIGURES_ALL_EMPTY = {
+  durationMs: null,
+  captureWallDurationMs: null,
+  driftPpm: null,
+  driftStdErrPpm: null,
+  driftSampleCount: null,
+  driftSpanMs: null,
+  driftEndpointPpm: null,
+  recorderUserAgent: null,
+  encodedMediaDurationMs: null,
+  encoderFamily: null,
+} as const;
+
 // The upload has already succeeded by the time the file is measured, so the
 // measurement gets a fixed time budget and never more. Typical cost is two
 // small range reads.
@@ -178,15 +193,18 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         // recorder, its figures stand. If it was recovery, which knows
         // neither the duration nor the capture stats, the row carries none
         // of them: fill in what only this request has, or it is lost for
-        // good. The filter requires every recorder-supplied column to be
+        // good. The filter requires every column this update can write to be
         // empty, and only this request's non-null values are written, so
         // nothing an earlier request saved can be overwritten or blanked.
+        const offered = {
+          durationMs: durationMs ?? null,
+          ...(captureStats ?? {}),
+          ...measured,
+        };
         const fill = Object.fromEntries(
-          Object.entries({
-            durationMs: durationMs ?? null,
-            ...(captureStats ?? {}),
-            ...measured,
-          }).filter(([, value]) => value !== null && value !== undefined),
+          Object.entries(offered).filter(
+            ([, value]) => value !== null && value !== undefined,
+          ),
         );
         try {
           if (Object.keys(fill).length > 0) {
@@ -194,11 +212,7 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
               where: {
                 id: segmentId,
                 status: "complete",
-                durationMs: null,
-                captureWallDurationMs: null,
-                driftSampleCount: null,
-                recorderUserAgent: null,
-                encodedMediaDurationMs: null,
+                ...RECORDER_FIGURES_ALL_EMPTY,
               },
               data: fill,
             });
