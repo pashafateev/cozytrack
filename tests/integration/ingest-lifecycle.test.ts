@@ -456,7 +456,10 @@ describe("ingest lifecycle service integration", () => {
         driftStdErrPpm: 12.25,
         driftSampleCount: 4,
         driftSpanMs: 2_100,
-        recorderUserAgent: userAgent,
+        driftEndpointPpm: -498.5,
+        // A NUL byte, which PostgreSQL rejects in text, must not be able to
+        // fail the completion.
+        recorderUserAgent: `${userAgent}\u0000`,
         // Not client-settable: the server measures these from the file.
         encodedMediaDurationMs: 1,
         encoderFamily: "spoofed",
@@ -494,6 +497,7 @@ describe("ingest lifecycle service integration", () => {
       driftStdErrPpm: 12.25,
       driftSampleCount: 4,
       driftSpanMs: 2_100,
+      driftEndpointPpm: -498.5,
       recorderUserAgent: userAgent,
       encoderFamily: "chrome",
     });
@@ -555,6 +559,7 @@ describe("ingest lifecycle service integration", () => {
       driftStdErrPpm: null,
       driftSampleCount: null,
       driftSpanMs: null,
+      driftEndpointPpm: null,
       recorderUserAgent: null,
       encoderFamily: null,
     });

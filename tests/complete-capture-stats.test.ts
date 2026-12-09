@@ -95,6 +95,7 @@ describe("POST /api/upload/complete capture stats", () => {
         driftStdErrPpm: 1.3,
         driftSampleCount: 923,
         driftSpanMs: 4_610_000,
+        driftEndpointPpm: -521.6,
         recorderUserAgent: SAFARI_UA,
       },
     });
@@ -108,6 +109,7 @@ describe("POST /api/upload/complete capture stats", () => {
       driftStdErrPpm: 1.3,
       driftSampleCount: 923,
       driftSpanMs: 4_610_000,
+      driftEndpointPpm: -521.6,
       recorderUserAgent: SAFARI_UA,
       encodedMediaDurationMs: 4_617_578,
       encoderFamily: "webkit",

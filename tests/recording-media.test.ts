@@ -109,6 +109,33 @@ describe("measureStoredWebm", () => {
     expect(seen).toEqual([undefined, '"v1"']);
   });
 
+  it.each([
+    ["a small file", {}],
+    ["a large file", { headBytes: 600, tailBytes: 1500, scanChunkBytes: 2000 }],
+  ])("reports nothing for %s truncated mid-packet", async (_name, windows) => {
+    // Valid packets, then a file that stops partway through one. The readable
+    // prefix must not be passed off as the duration of the stored segment.
+    const whole = fixtureBytes("chromium");
+    const { readRange } = rangeReaderOver(whole.subarray(0, whole.length - 50));
+
+    expect(await measureStoredWebm("key", { readRange, ...windows })).toBeNull();
+  });
+
+  it("reports nothing for a file whose tail is corrupt", async () => {
+    const file = fixtureBytes("webkit").slice();
+    file.fill(0, file.length - 200);
+    const { readRange } = rangeReaderOver(file);
+
+    expect(
+      await measureStoredWebm("key", {
+        readRange,
+        headBytes: 600,
+        tailBytes: 1500,
+        scanChunkBytes: 2000,
+      }),
+    ).toBeNull();
+  });
+
   it("returns null for a file with no audio packets", async () => {
     const { readRange } = rangeReaderOver(new Uint8Array([5, 6, 7]));
 

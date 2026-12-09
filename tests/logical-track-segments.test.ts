@@ -47,6 +47,14 @@ const mocks = vi.hoisted(() => ({
   resolvePrincipal: vi.fn<() => Promise<Principal | null>>(),
 }));
 
+// Stored-file measurement has its own tests; here it reports "not measured".
+vi.mock("@/lib/recording-media", () => ({
+  measureSegmentRecording: async () => ({
+    encodedMediaDurationMs: null,
+    encoderFamily: null,
+  }),
+}));
+
 vi.mock("@/lib/db", () => {
   const client = {
     // withSessionLock runs its callback inside db.$transaction and issues a raw

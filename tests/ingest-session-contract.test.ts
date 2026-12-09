@@ -59,6 +59,7 @@ const segmentRow = {
   driftStdErrPpm: 1.3,
   driftSampleCount: 923,
   driftSpanMs: 4_610_000,
+  driftEndpointPpm: -521.6,
   recorderUserAgent: SAFARI_UA,
   encoderFamily: "webkit",
 };
@@ -128,6 +129,7 @@ describe("GET /api/ingest/sessions/:id contract", () => {
         driftStdErrPpm: 1.3,
         driftSampleCount: 923,
         driftSpanMs: 4_610_000,
+        driftEndpointPpm: -521.6,
         recorderUserAgent: SAFARI_UA,
         encoderFamily: "webkit",
       },

@@ -129,6 +129,7 @@ describe("upload client auth", () => {
       driftStdErrPpm: 4,
       driftSampleCount: 12,
       driftSpanMs: 55_000,
+      driftEndpointPpm: -515,
       recorderUserAgent: "TestAgent/1.0",
     };
 

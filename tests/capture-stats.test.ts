@@ -66,6 +66,57 @@ describe("CaptureMeter", () => {
     },
   );
 
+  it("does not report confident drift when only chunk delivery is falling behind", async () => {
+    // The media clock is exact, but each chunk is delivered a little later
+    // than the last: 520 ms of extra latency by the end of ~1000 s. Arrival
+    // times alone look exactly like a -520 ppm clock. The total media
+    // captured by stop does not, and must veto the fit.
+    const time = clock();
+    const meter = new CaptureMeter({ now: time.now });
+    meter.markStarted();
+    const chunkCount = 200;
+    const chunkMs = 5000;
+    for (let index = 1; index <= chunkCount; index += 1) {
+      const mediaMs = index * chunkMs;
+      const latencyMs = (520 * index) / chunkCount;
+      time.set(10_000 + mediaMs + latencyMs);
+      meter.observeMediaTime(mediaMs);
+    }
+    // Stop: the final flush brings the media up to the stop instant.
+    const stopAt = chunkCount * chunkMs + 520 + 2000;
+    time.set(10_000 + stopAt);
+    meter.markStopRequested();
+    meter.observeMediaTime(stopAt);
+    const stats = await meter.finish();
+
+    expect(stats.driftPpm).toBeCloseTo(-520, 0);
+    expect(Math.abs(stats.driftEndpointPpm!)).toBeLessThan(5);
+    // Far too uncertain to act on: the error bar is of the order of the
+    // disagreement, not the near-zero error of the fit itself.
+    expect(stats.driftStdErrPpm!).toBeGreaterThan(300);
+  });
+
+  it("keeps a real drift confident when the total media captured agrees with the fit", async () => {
+    const time = clock();
+    const meter = new CaptureMeter({ now: time.now });
+    meter.markStarted();
+    const chunkCount = 924; // 77 minutes
+    const rate = 1 - 520e-6;
+    for (let index = 1; index <= chunkCount; index += 1) {
+      time.set(10_000 + index * 5000 + 40);
+      meter.observeMediaTime(index * 5000 * rate);
+    }
+    const stopAt = chunkCount * 5000 + 3000;
+    time.set(10_000 + stopAt);
+    meter.markStopRequested();
+    meter.observeMediaTime(stopAt * rate - 40);
+    const stats = await meter.finish();
+
+    expect(stats.driftPpm).toBeCloseTo(-520, 0);
+    expect(Math.abs(stats.driftEndpointPpm! - -520)).toBeLessThan(15);
+    expect(stats.driftStdErrPpm!).toBeLessThan(5);
+  });
+
   it("leaves the chunk flushed after stop out of the fit", async () => {
     const chunks = fixtureChunks("chromium");
     const mediaEnds = mediaEndAfterEachChunk(chunks);
@@ -148,6 +199,7 @@ describe("CaptureMeter", () => {
       driftStdErrPpm: null,
       driftSampleCount: 0,
       driftSpanMs: 0,
+      driftEndpointPpm: null,
       recorderUserAgent: null,
     });
   });
@@ -167,6 +219,7 @@ describe("sanitizeCaptureStats", () => {
         driftStdErrPpm: 1.5,
         driftSampleCount: 924,
         driftSpanMs: 4_615_000,
+        driftEndpointPpm: -518.75,
         recorderUserAgent: "Mozilla/5.0 (Macintosh) Version/26.0 Safari/605.1.15",
       }),
     ).toEqual({
@@ -175,6 +228,7 @@ describe("sanitizeCaptureStats", () => {
       driftStdErrPpm: 1.5,
       driftSampleCount: 924,
       driftSpanMs: 4_615_000,
+      driftEndpointPpm: -518.75,
       recorderUserAgent: "Mozilla/5.0 (Macintosh) Version/26.0 Safari/605.1.15",
     });
   });
@@ -202,6 +256,7 @@ describe("sanitizeCaptureStats", () => {
       driftStdErrPpm: null,
       driftSampleCount: null,
       driftSpanMs: 60_000,
+      driftEndpointPpm: null,
       recorderUserAgent: null,
     });
   });
@@ -210,6 +265,18 @@ describe("sanitizeCaptureStats", () => {
     const stats = sanitizeCaptureStats({ driftPpm: 250_000, driftStdErrPpm: 3 });
     expect(stats?.driftPpm).toBeNull();
     expect(stats?.driftStdErrPpm).toBeNull();
+  });
+
+  it("strips control characters, which the database rejects, from the user agent", () => {
+    const stats = sanitizeCaptureStats({
+      recorderUserAgent: "Mozilla/5.0\u0000 (Mac\u0007intosh)\n Safari",
+    });
+    expect(stats?.recorderUserAgent).toBe("Mozilla/5.0 (Macintosh) Safari");
+  });
+
+  it("drops an endpoint drift figure too large to be clock drift", () => {
+    expect(sanitizeCaptureStats({ driftEndpointPpm: 9e9 })?.driftEndpointPpm).toBeNull();
+    expect(sanitizeCaptureStats({ driftEndpointPpm: -12.5 })?.driftEndpointPpm).toBe(-12.5);
   });
 
   it("truncates an overlong user agent", () => {

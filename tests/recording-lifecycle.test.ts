@@ -1053,6 +1053,7 @@ describe("RecordingLifecycleController capture stats", () => {
       driftStdErrPpm: null,
       driftSampleCount: 0,
       driftSpanMs: 0,
+      driftEndpointPpm: null,
       recorderUserAgent: "HarnessAgent/1.0",
     });
   });
