@@ -254,6 +254,28 @@ describe("container nesting", () => {
 });
 
 describe("tail search cost", () => {
+  it("does not copy the rest of the tail for candidates that end in an incomplete element", () => {
+    const head = new Uint8Array([
+      ...EBML_HEADER,
+      ...SEGMENT_UNKNOWN,
+      ...CLUSTER_UNKNOWN,
+      ...TIMESTAMP_ZERO,
+      ...block(0),
+    ]);
+    // Each candidate is a cluster start followed by a block claiming 3 MB of
+    // payload that never arrives. The parser consumes a dozen bytes and then
+    // waits; buffering what is left, per candidate, would copy the tail over
+    // and over.
+    const unit = [...CLUSTER_UNKNOWN, ...TIMESTAMP_ZERO, 0xa3, 0x10, 0x2d, 0xc6, 0xc0];
+    const tail = new Uint8Array(unit.length * 2000);
+    for (let i = 0; i < 2000; i += 1) tail.set(unit, i * unit.length);
+
+    const cost = { parsedBytes: 0, copiedBytes: 0 };
+    expect(measureWebmTimelineFromEnds(head, tail, { cost })).toBeNull();
+    expect(cost.copiedBytes).toBe(0);
+    expect(cost.parsedBytes).toBeLessThanOrEqual(tail.length * 5);
+  });
+
   it("stops after a bounded amount of parsing when many cluster candidates fail late", () => {
     const head = new Uint8Array([
       ...EBML_HEADER,
@@ -269,7 +291,7 @@ describe("tail search cost", () => {
     const tail = new Uint8Array(unit.length * 2000 + 1);
     for (let i = 0; i < 2000; i += 1) tail.set(unit, i * unit.length);
 
-    const cost = { parsedBytes: 0 };
+    const cost = { parsedBytes: 0, copiedBytes: 0 };
     expect(measureWebmTimelineFromEnds(head, tail, { cost })).toBeNull();
     expect(cost.parsedBytes).toBeGreaterThan(0);
     expect(cost.parsedBytes).toBeLessThanOrEqual(tail.length * 5);

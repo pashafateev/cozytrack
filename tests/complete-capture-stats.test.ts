@@ -267,6 +267,29 @@ describe("POST /api/upload/complete capture stats", () => {
     });
   });
 
+  it("does not overwrite a partial report a concurrent request saved", async () => {
+    mocks.measureSegmentRecording.mockImplementation(async () => {
+      // The first request's report held only the drift figures.
+      mocks.segment = {
+        ...mocks.segment,
+        status: "complete",
+        driftPpm: -520,
+        driftStdErrPpm: 2,
+      };
+      return { encodedMediaDurationMs: null, encoderFamily: null };
+    });
+
+    const res = await complete({
+      durationMs: 2500,
+      captureStats: { driftPpm: 77, driftStdErrPpm: 9, captureWallDurationMs: 2480 },
+    });
+
+    expect(res.status).toBe(200);
+    expect(mocks.segment).toMatchObject({ driftPpm: -520, driftStdErrPpm: 2 });
+    expect(mocks.segment).not.toHaveProperty("captureWallDurationMs");
+    expect(mocks.segment).not.toHaveProperty("durationMs");
+  });
+
   it("carries on when a concurrent request completed the segment during measurement", async () => {
     mocks.measureSegmentRecording.mockImplementation(async () => {
       mocks.segment = { ...mocks.segment, status: "complete", durationMs: 2400 };
