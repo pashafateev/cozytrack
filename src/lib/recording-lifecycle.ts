@@ -388,15 +388,11 @@ export class RecordingLifecycleController {
               `Failed to stop recorder for slot ${slot.key}:`,
               stopResult.reason,
             );
-            return this.handleSlotFailure(slot, stopResult.reason)
-              .then(() =>
-                // A recorder that captured nothing left nothing to recover.
-                // Conclude its server track so it cannot sit in `recording`.
-                isNoRecordingData(stopResult.reason)
-                  ? this.concludeAbandonedSlot(slot)
-                  : undefined,
-              )
-              .then(() => false);
+            return (
+              isNoRecordingData(stopResult.reason)
+                ? this.concludeEmptySlot(slot, stopResult.reason)
+                : this.handleSlotFailure(slot, stopResult.reason)
+            ).then(() => false);
           }
           return this.finalizeSlot(
             slot,
@@ -572,10 +568,13 @@ export class RecordingLifecycleController {
           // open for recovery — concluding it would let /complete delete the
           // chunk objects. Keep + surface the backup so the recovery panel
           // can re-drive the track in-session.
-          await this.handleSlotFailure(slot, stopErr);
           // Unless it captured nothing at all: then there is nothing to
           // recover, and the track is concluded like any other empty slot.
-          if (isNoRecordingData(stopErr)) await this.concludeAbandonedSlot(slot);
+          if (isNoRecordingData(stopErr)) {
+            await this.concludeEmptySlot(slot, stopErr);
+          } else {
+            await this.handleSlotFailure(slot, stopErr);
+          }
         }
         if (blob) {
           await this.finalizeSlot(
@@ -816,6 +815,19 @@ export class RecordingLifecycleController {
       await this.handleSlotFailure(slot, err);
       return false;
     }
+  }
+
+  /**
+   * A slot whose recorder captured nothing. There is nothing to recover, so
+   * its (empty) backup is not put up as a failed one: the studio shows a
+   * single backup, and an empty one would hide a sibling's that has audio.
+   * The host is told through the error line, and the server track is
+   * concluded so it cannot sit in `recording`.
+   */
+  private async concludeEmptySlot(slot: SlotState, err: unknown): Promise<void> {
+    this.surfaceManifest(slot.key, null);
+    this.surfaceError(slot.key, backupErrorMessage(err));
+    await this.concludeAbandonedSlot(slot);
   }
 
   /** Keep the slot's backup for recovery and surface the failure in-session. */
