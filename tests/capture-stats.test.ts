@@ -1,0 +1,178 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { CaptureMeter, sanitizeCaptureStats } from "@/lib/capture-stats";
+import { WebmTimelineReader } from "@/lib/webm-timeline";
+
+function fixtureChunks(name: string): Uint8Array[] {
+  const dir = path.resolve(__dirname, "fixtures/webm");
+  const bytes = new Uint8Array(readFileSync(path.join(dir, `${name}.webm`)));
+  const { chunkSizes } = JSON.parse(
+    readFileSync(path.join(dir, `${name}.json`), "utf8"),
+  ) as { chunkSizes: number[] };
+  let offset = 0;
+  return chunkSizes.map((size) => {
+    const chunk = bytes.slice(offset, offset + size);
+    offset += size;
+    return chunk;
+  });
+}
+
+/** Media time captured after each recorder chunk, per the timeline reader. */
+function mediaEndAfterEachChunk(chunks: Uint8Array[]): number[] {
+  const reader = new WebmTimelineReader();
+  return chunks.map((chunk) => {
+    reader.push(chunk);
+    return reader.snapshot().mediaEndMs!;
+  });
+}
+
+function clock(startAt = 10_000) {
+  let now = startAt;
+  return {
+    now: () => now,
+    set: (value: number) => {
+      now = value;
+    },
+  };
+}
+
+describe("CaptureMeter", () => {
+  it.each(["chromium", "webkit"])(
+    "measures drift from real %s recorder chunks against the monotonic clock",
+    async (name) => {
+      const chunks = fixtureChunks(name);
+      const mediaEnds = mediaEndAfterEachChunk(chunks);
+      const time = clock();
+      const meter = new CaptureMeter({ now: time.now, userAgent: "TestAgent/1.0" });
+
+      time.set(10_000);
+      meter.markStarted();
+      // Deliver each chunk at the wall time a recorder whose media clock runs
+      // 520 ppm slow would: wall = media / (1 - 520e-6), plus a fixed lag.
+      for (const [index, chunk] of chunks.entries()) {
+        time.set(10_000 + mediaEnds[index]! / (1 - 520e-6) + 35);
+        meter.observeChunk(new Blob([chunk]));
+      }
+      time.set(10_000 + 2600);
+      meter.markStopRequested();
+      const stats = await meter.finish();
+
+      expect(stats.driftSampleCount).toBe(chunks.length);
+      expect(stats.driftPpm).toBeCloseTo(-520, 3);
+      expect(stats.driftStdErrPpm).toBeLessThan(0.01);
+      expect(stats.captureWallDurationMs).toBe(2600);
+      expect(stats.recorderUserAgent).toBe("TestAgent/1.0");
+    },
+  );
+
+  it("leaves the chunk flushed after stop out of the fit", async () => {
+    const chunks = fixtureChunks("chromium");
+    const mediaEnds = mediaEndAfterEachChunk(chunks);
+    const time = clock();
+    const meter = new CaptureMeter({ now: time.now });
+    meter.markStarted();
+    for (const [index, chunk] of chunks.slice(0, 3).entries()) {
+      time.set(10_000 + mediaEnds[index]!);
+      meter.observeChunk(new Blob([chunk]));
+    }
+    time.set(10_000 + 2500);
+    meter.markStopRequested();
+    // The final chunk can arrive long after the audio it holds was captured
+    // (issue #216): its arrival time says nothing about the media clock.
+    time.set(10_000 + 9000);
+    meter.observeChunk(new Blob([chunks[3]!]));
+    const stats = await meter.finish();
+
+    expect(stats.driftSampleCount).toBe(3);
+    expect(stats.driftPpm).toBeCloseTo(0, 3);
+    expect(stats.captureWallDurationMs).toBe(2500);
+  });
+
+  it("still reports the capture duration when chunks are not parseable WebM", async () => {
+    const time = clock();
+    const meter = new CaptureMeter({ now: time.now });
+    meter.markStarted();
+    time.set(15_000);
+    meter.observeChunk(new Blob(["chunk-0"]));
+    time.set(20_000);
+    meter.observeChunk(new Blob(["chunk-1"]));
+    time.set(21_250.4);
+    meter.markStopRequested();
+    const stats = await meter.finish();
+
+    expect(stats).toEqual({
+      captureWallDurationMs: 11_250,
+      driftPpm: null,
+      driftStdErrPpm: null,
+      driftSampleCount: 0,
+      driftSpanMs: 0,
+      recorderUserAgent: null,
+    });
+  });
+
+  it("reports no capture duration when the recorder never started", async () => {
+    const meter = new CaptureMeter({ now: () => 1 });
+    expect((await meter.finish()).captureWallDurationMs).toBeNull();
+  });
+});
+
+describe("sanitizeCaptureStats", () => {
+  it("accepts a well-formed report", () => {
+    expect(
+      sanitizeCaptureStats({
+        captureWallDurationMs: 4_620_000.4,
+        driftPpm: -520.25,
+        driftStdErrPpm: 1.5,
+        driftSampleCount: 924,
+        driftSpanMs: 4_615_000,
+        recorderUserAgent: "Mozilla/5.0 (Macintosh) Version/26.0 Safari/605.1.15",
+      }),
+    ).toEqual({
+      captureWallDurationMs: 4_620_000,
+      driftPpm: -520.25,
+      driftStdErrPpm: 1.5,
+      driftSampleCount: 924,
+      driftSpanMs: 4_615_000,
+      recorderUserAgent: "Mozilla/5.0 (Macintosh) Version/26.0 Safari/605.1.15",
+    });
+  });
+
+  it("returns null for a missing or non-object report", () => {
+    expect(sanitizeCaptureStats(undefined)).toBeNull();
+    expect(sanitizeCaptureStats(null)).toBeNull();
+    expect(sanitizeCaptureStats("520")).toBeNull();
+    expect(sanitizeCaptureStats([1, 2])).toBeNull();
+  });
+
+  it("nulls out fields that are malformed or implausible, keeping the rest", () => {
+    expect(
+      sanitizeCaptureStats({
+        captureWallDurationMs: -5,
+        driftPpm: "fast",
+        driftStdErrPpm: Number.NaN,
+        driftSampleCount: 12.5,
+        driftSpanMs: 60_000,
+        recorderUserAgent: 42,
+      }),
+    ).toEqual({
+      captureWallDurationMs: null,
+      driftPpm: null,
+      driftStdErrPpm: null,
+      driftSampleCount: null,
+      driftSpanMs: 60_000,
+      recorderUserAgent: null,
+    });
+  });
+
+  it("drops a drift figure too large to be clock drift, with its error", () => {
+    const stats = sanitizeCaptureStats({ driftPpm: 250_000, driftStdErrPpm: 3 });
+    expect(stats?.driftPpm).toBeNull();
+    expect(stats?.driftStdErrPpm).toBeNull();
+  });
+
+  it("truncates an overlong user agent", () => {
+    const stats = sanitizeCaptureStats({ recorderUserAgent: "x".repeat(2000) });
+    expect(stats?.recorderUserAgent).toHaveLength(512);
+  });
+});
