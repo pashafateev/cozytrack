@@ -174,6 +174,16 @@ export class WebmTimelineReader {
     return this.declaredEnd;
   }
 
+  /**
+   * Like atElementBoundary, and also true before any input: a stream nobody
+   * has fed is not a truncated one.
+   */
+  get atStreamBoundary(): boolean {
+    return this.offset === 0 && this.pending.length === 0
+      ? !this.failed
+      : this.atElementBoundary;
+  }
+
   /** Bytes copied aside while waiting for the rest of an element. */
   get copiedBytes(): number {
     return this.copied;

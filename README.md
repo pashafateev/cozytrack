@@ -277,7 +277,7 @@ track also carries `segmentCount` and `segments`, one entry per recorder run
 | `captureWallDurationMs` | browser | `performance.now()` time from recorder start to stop request. |
 | `encodedMediaDurationMs` | server | Media duration measured from the stored file: last packet pts + duration, minus first packet pts. |
 | `driftPpm` | browser | Drift of the encoded media timeline against `performance.now()`, in parts per million. Negative means the recording runs short of real time. |
-| `driftStdErrPpm` | browser | Uncertainty of `driftPpm`: the fit's standard error combined with its full disagreement with `driftEndpointPpm`. Large on short takes. |
+| `driftStdErrPpm` | browser | Uncertainty of `driftPpm`: the fit's standard error combined with its full disagreement with `driftEndpointPpm`. Large on short takes. `null` when there is no `driftEndpointPpm` to check the fit against; treat that as not confident. |
 | `driftSampleCount`, `driftSpanMs` | browser | Recorder chunks used in the drift fit, and the capture time they span. |
 | `driftEndpointPpm` | browser | Independent cross-check: total media captured against total capture time, in ppm. Coarse on short takes, but unaffected by late chunk delivery, which can masquerade as drift in the fit. |
 | `recorderUserAgent` | browser | User agent of the recording browser. |

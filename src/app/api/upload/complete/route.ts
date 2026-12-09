@@ -196,10 +196,12 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         // good. The filter requires every column this update can write to be
         // empty, and only this request's non-null values are written, so
         // nothing an earlier request saved can be overwritten or blanked.
+        // The server-measured fields are deliberately not offered: the file
+        // was measured before recovery ran, and recovery may have rebuilt it
+        // from chunk parts, so that measurement may describe a different file.
         const offered = {
           durationMs: durationMs ?? null,
           ...(captureStats ?? {}),
-          ...measured,
         };
         const fill = Object.fromEntries(
           Object.entries(offered).filter(

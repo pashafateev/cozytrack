@@ -20,7 +20,8 @@ export type CaptureStats = {
   driftPpm: number | null;
   /**
    * Uncertainty of driftPpm, in ppm: the fit's standard error combined with
-   * its full disagreement with driftEndpointPpm.
+   * its full disagreement with driftEndpointPpm. Null when there is no
+   * endpoint figure to check the fit against.
    */
   driftStdErrPpm: number | null;
   /** Recorder chunks the drift fit used. */
@@ -124,7 +125,10 @@ export class CaptureMeter {
 
     let driftEndpointPpm: number | null = null;
     let driftStdErrPpm = drift.driftStdErrPpm;
-    if (!this.broken && captureWallMs !== null && captureWallMs > 0 && this.latestMediaMs !== null) {
+    // The total is only known if the chunk stream ended on a whole element.
+    // A stream cut off inside a packet gives a prefix, not a total.
+    const totalKnown = !this.broken && this.reader.atStreamBoundary;
+    if (totalKnown && captureWallMs !== null && captureWallMs > 0 && this.latestMediaMs !== null) {
       const capturedMediaMs = this.latestMediaMs - this.mediaStartMs;
       driftEndpointPpm = ((capturedMediaMs - captureWallMs) / captureWallMs) * 1e6;
       if (drift.driftPpm !== null && driftStdErrPpm !== null) {
@@ -137,6 +141,9 @@ export class CaptureMeter {
           drift.driftPpm - driftEndpointPpm,
         );
       }
+    } else {
+      // Nothing corroborates the fit, so it gets no error bar to be judged by.
+      driftStdErrPpm = null;
     }
 
     return {
