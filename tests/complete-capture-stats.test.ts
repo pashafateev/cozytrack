@@ -357,6 +357,59 @@ describe("POST /api/upload/complete capture stats", () => {
     });
   });
 
+  it("also discards the browser's drift figures when recovery has written a separate source", async () => {
+    // A source stitched from chunk parts may have gaps the browser's capture
+    // did not: its drift figures describe a different timeline.
+    mocks.sourceExists.mockResolvedValue(true);
+
+    await complete({
+      durationMs: 2500,
+      captureStats: {
+        captureWallDurationMs: 2480,
+        driftPpm: -520,
+        driftStdErrPpm: 2,
+        driftSampleCount: 900,
+        driftSpanMs: 2400,
+        driftEndpointPpm: -518,
+        recorderUserAgent: SAFARI_UA,
+      },
+    });
+
+    expect(mocks.segment).toMatchObject({
+      captureWallDurationMs: 2480,
+      recorderUserAgent: SAFARI_UA,
+      driftPpm: null,
+      driftStdErrPpm: null,
+      driftSampleCount: null,
+      driftSpanMs: null,
+      driftEndpointPpm: null,
+    });
+  });
+
+  it("completes the segment when the post-measurement storage check stalls", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      mocks.sourceExists.mockImplementation(() => new Promise<boolean>(() => {}));
+
+      const pending = complete({ durationMs: 2500 });
+      await vi.advanceTimersByTimeAsync(60_000);
+      const res = await pending;
+
+      expect(res.status).toBe(200);
+      // Whether the measurement still describes the stored file could not be
+      // confirmed, so it is not kept.
+      expect(mocks.segment).toMatchObject({
+        status: "complete",
+        durationMs: 2500,
+        encodedMediaDurationMs: null,
+      });
+      expect(mocks.materializeTrack).toHaveBeenCalledWith("t1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps a measurement that was taken from the preserved source itself", async () => {
     mocks.measureSegmentRecording.mockResolvedValue({
       encodedMediaDurationMs: 2459,
@@ -388,6 +441,34 @@ describe("POST /api/upload/complete capture stats", () => {
       captureWallDurationMs: 2480,
     });
     expect(mocks.measureSegmentRecording).not.toHaveBeenCalled();
+  });
+
+  it("does not attach the browser's drift figures to a segment recovery completed", async () => {
+    // Recovery may have built the segment from chunk parts with gaps. The
+    // browser's drift fit describes its own full capture, not that file.
+    mocks.segment = { ...mocks.segment, status: "complete" };
+
+    await complete({
+      durationMs: 2500,
+      captureStats: {
+        captureWallDurationMs: 2480,
+        driftPpm: -520,
+        driftStdErrPpm: 2,
+        driftSampleCount: 900,
+        driftSpanMs: 2400,
+        driftEndpointPpm: -518,
+        recorderUserAgent: SAFARI_UA,
+      },
+    });
+
+    expect(mocks.segment).toMatchObject({
+      durationMs: 2500,
+      captureWallDurationMs: 2480,
+      recorderUserAgent: SAFARI_UA,
+    });
+    for (const field of ["driftPpm", "driftStdErrPpm", "driftSampleCount", "driftSpanMs", "driftEndpointPpm"]) {
+      expect(mocks.segment).not.toHaveProperty(field);
+    }
   });
 
   it("does not re-measure a segment that was already complete", async () => {

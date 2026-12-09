@@ -923,6 +923,43 @@ describe("recoverInterruptedTrackSegments", () => {
     expect(trackStore.get("t1")?.status).toBe("uploading");
   });
 
+  it("clears figures measured from the browser's upload when it stitches a source from chunks", async () => {
+    seedTrack({ status: "recording" });
+    // A concurrent /complete has already stored what it measured from the
+    // browser's own upload, and the browser's drift fit.
+    seedSegment({
+      id: "t1",
+      segmentIndex: 0,
+      status: "recording",
+      encodedMediaDurationMs: 4_617_578,
+      encoderFamily: "webkit",
+      driftPpm: -520,
+      driftStdErrPpm: 2,
+      driftSampleCount: 900,
+      driftSpanMs: 4_600_000,
+      driftEndpointPpm: -518,
+      captureWallDurationMs: 4_620_000,
+    } as never);
+    seedSegment({ id: "seg-2", segmentIndex: 1, status: "complete", durationMs: 5000 });
+    putS3("sessions/s1/tracks/t1/0.webm", new Uint8Array([0xaa, 0xaa]));
+
+    await recoverInterruptedTrackSegments("t1", 1);
+
+    // The stitched source is a different file, possibly with gaps: none of
+    // those figures describe it. What the recorder did, they still do.
+    expect(segmentStore.get("t1")).toMatchObject({
+      status: "complete",
+      encodedMediaDurationMs: null,
+      encoderFamily: null,
+      driftPpm: null,
+      driftStdErrPpm: null,
+      driftSampleCount: null,
+      driftSpanMs: null,
+      driftEndpointPpm: null,
+      captureWallDurationMs: 4_620_000,
+    });
+  });
+
   it("stitches older interrupted chunks into an immutable segment source", async () => {
     seedTrack({ status: "recording" });
     seedSegment({ id: "t1", segmentIndex: 0, status: "recording" });
