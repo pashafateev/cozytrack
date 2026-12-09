@@ -67,12 +67,15 @@ export class CaptureMeter {
   }
 
   observeChunk(chunk: Blob): void {
-    if (this.broken || this.startedAt === null) return;
+    if (this.broken) return;
     // A chunk delivered after stop was requested is the recorder's final
     // flush. It can arrive long after its audio was captured, so its arrival
-    // time is not an observation of the media clock. It is still read, to
-    // keep the timeline reader's position in the stream correct.
-    const wallMs = this.stopRequestedAt === null ? this.now() - this.startedAt : null;
+    // time is not an observation of the media clock. Every chunk is still
+    // read, timed or not, to keep the reader's position in the stream.
+    const wallMs =
+      this.startedAt !== null && this.stopRequestedAt === null
+        ? this.now() - this.startedAt
+        : null;
     this.queue = this.queue
       .then(async () => {
         if (this.broken) return;

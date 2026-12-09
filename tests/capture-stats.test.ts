@@ -89,6 +89,24 @@ describe("CaptureMeter", () => {
     expect(stats.captureWallDurationMs).toBe(2500);
   });
 
+  it("keeps its place in the stream when a chunk arrives before start is marked", async () => {
+    const chunks = fixtureChunks("chromium");
+    const mediaEnds = mediaEndAfterEachChunk(chunks);
+    const time = clock();
+    const meter = new CaptureMeter({ now: time.now });
+    meter.observeChunk(new Blob([chunks[0] as BlobPart]));
+    meter.markStarted();
+    for (const [index, chunk] of chunks.entries()) {
+      if (index === 0) continue;
+      time.set(10_000 + mediaEnds[index]!);
+      meter.observeChunk(new Blob([chunk as BlobPart]));
+    }
+    const stats = await meter.finish();
+
+    expect(stats.driftSampleCount).toBe(chunks.length - 1);
+    expect(stats.driftPpm).toBeCloseTo(0, 3);
+  });
+
   it("still reports the capture duration when chunks are not parseable WebM", async () => {
     const time = clock();
     const meter = new CaptureMeter({ now: time.now });
