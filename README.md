@@ -264,6 +264,32 @@ Downstream processors can discover and download ready sessions through `/api/ing
 X-API-Key: <COZYTRACK_API_KEY>
 ```
 
+`GET /api/ingest/sessions/:id` returns the session with its track rows. Each
+track also carries `segmentCount` and `segments`, one entry per recorder run
+(a reconnect starts a new segment), in order:
+
+| Field | Source | Meaning |
+| --- | --- | --- |
+| `id`, `segmentIndex`, `status` | server | Segment identity and state. |
+| `startedAt` | server | When the segment row was created (its first presign). Close to, but not, the instant capture began. |
+| `completedAt` | server | When the segment completed. |
+| `durationMs` | browser | Wall-clock duration reported at completion. |
+| `captureWallDurationMs` | browser | `performance.now()` time from recorder start to stop request. |
+| `encodedMediaDurationMs` | server | Media duration measured from the stored file: last packet pts + duration, minus first packet pts. |
+| `driftPpm` | browser | Drift of the encoded media timeline against `performance.now()`, in parts per million. Negative means the recording runs short of real time. |
+| `driftStdErrPpm` | browser | Standard error of `driftPpm`: the confidence figure. Large on short takes. |
+| `driftSampleCount`, `driftSpanMs` | browser | Recorder chunks used in the drift fit, and the capture time they span. |
+| `recorderUserAgent` | browser | User agent of the recording browser. |
+| `encoderFamily` | server | `chrome`, `webkit`, `firefox` or `ffmpeg`, from the file's muxer tag, else the user agent. |
+
+Cozytrack only measures; it never resamples or edits source media. To correct
+a drifting track downstream, stretch it by `1 / (1 + driftPpm / 1e6)`, and
+only when `driftPpm` is large against `driftStdErrPpm`. Any field can be
+`null`: older recordings, segments completed by server-side recovery, and
+takes shorter than three recorder chunks have no drift figure. Browser-sourced
+values are client reports, validated for shape and range but not otherwise
+trusted.
+
 After a session has been processed, raw recording files can be purged:
 
 ```http
