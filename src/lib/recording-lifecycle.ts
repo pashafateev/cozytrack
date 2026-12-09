@@ -273,9 +273,6 @@ export class RecordingLifecycleController {
     { seq: number; manifest: RecordingBackupManifest | null }
   >();
   private slotErrors = new Map<string, { seq: number; message: string | null }>();
-  // In-flight writes of chunks that arrived after their slot's stop failed,
-  // keyed by backup id. See keepLateChunk and settleLateWrites.
-  private lateWrites = new Map<string, Set<Promise<void>>>();
 
   constructor(private readonly deps: RecordingLifecycleDeps) {}
 
@@ -692,87 +689,32 @@ export class RecordingLifecycleController {
   }
 
   /**
-   * A chunk from a slot whose stop already failed. That slot is headed for
-   * recovery, so the chunk is kept everywhere recovery looks: in the slot's
-   * local backup when it has one, and in storage as a part of the same
-   * segment, sent with the slot's own credentials. Remote-only slots have no
-   * backup, so the upload is then the only copy.
+   * A chunk from a slot whose stop already failed (the recorder's stop event
+   * did not arrive in time). The slot is over as far as the take goes: this
+   * chunk is not uploaded or counted, because the upload tracker is shared and
+   * may by now belong to another take.
    *
-   * It is never counted or tracked: the upload tracker is shared, and may by
-   * now be tracking a new take that this audio is no part of.
+   * It is still added to the slot's local backup, best effort, so a tail that
+   * turns up late is not simply thrown away. That is deliberately all: no
+   * separate upload, no refresh of the studio, no coordination with a retry
+   * already under way. A browser delivering audio more than 30 s after being
+   * asked to stop has not been observed, and the earlier, fuller handling of
+   * it cost far more than the case is worth.
    */
   private keepLateChunk(slot: SlotState, chunk: Blob, index: number): void {
-    const writes: Promise<void>[] = [];
-    const backupId = slot.backupId;
-    if (backupId) {
-      writes.push(
-        this.deps.backupStore
-          .saveChunk({
-            sessionId: this.deps.sessionId,
-            trackId: slot.trackId,
-            segmentId: slot.segmentId,
-            chunkIndex: index,
-            chunk,
-            capturedAt: new Date(),
-          })
-          .then((backup) => {
-            // The studio offers retry and download from the surfaced
-            // manifest. If it is still showing this slot's backup, it has to
-            // learn about the new chunk — which may be the first one.
-            const surfaced = this.slotManifests.get(slot.key)?.manifest;
-            if (backup && surfaced?.id === backupId) {
-              this.surfaceManifest(slot.key, backup);
-            }
-          })
-          .catch((backupErr) => {
-            console.error("Failed to keep late recording chunk in local backup:", backupErr);
-          }),
-      );
-    }
-    writes.push(
-      (async () => {
-        const url = await this.deps.uploadApi.getPresignedUploadUrl(
-          this.deps.sessionId,
-          slot.trackId,
-          index,
-          undefined,
-          { segmentId: slot.segmentId },
-          slot.uploadToken,
-        );
-        await this.deps.uploadApi.uploadChunk(url, chunk);
-      })().catch((uploadErr) => {
-        console.error("Failed to upload late recording chunk:", uploadErr);
-      }),
-    );
-
-    // Remembered until done, so recovery of this backup can wait for them.
-    const key = backupId ?? recordingBackupId(this.deps.sessionId, slot.segmentId);
-    const inFlight = this.lateWrites.get(key) ?? new Set<Promise<void>>();
-    this.lateWrites.set(key, inFlight);
-    for (const write of writes) {
-      inFlight.add(write);
-      void write.finally(() => {
-        inFlight.delete(write);
-        if (inFlight.size === 0 && this.lateWrites.get(key) === inFlight) {
-          this.lateWrites.delete(key);
-        }
+    if (!slot.backupId) return;
+    void this.deps.backupStore
+      .saveChunk({
+        sessionId: this.deps.sessionId,
+        trackId: slot.trackId,
+        segmentId: slot.segmentId,
+        chunkIndex: index,
+        chunk,
+        capturedAt: new Date(),
+      })
+      .catch((backupErr) => {
+        console.error("Failed to keep late recording chunk in local backup:", backupErr);
       });
-    }
-  }
-
-  /**
-   * Resolves once no late chunk of the given backup is still being written.
-   * Recovery must wait on this before it builds a recording from the backup:
-   * otherwise a tail that is still being saved can be left out, and the
-   * backup cleared underneath it. It cannot wait for a chunk the recorder has
-   * not delivered yet.
-   */
-  async settleLateWrites(backupId: string): Promise<void> {
-    for (;;) {
-      const inFlight = this.lateWrites.get(backupId);
-      if (!inFlight || inFlight.size === 0) return;
-      await Promise.allSettled(Array.from(inFlight));
-    }
   }
 
   // ---- Stop pipeline ----

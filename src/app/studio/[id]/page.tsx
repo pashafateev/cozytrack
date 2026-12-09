@@ -1873,9 +1873,6 @@ function RoomContent({
     setBackupAction("retrying");
     setBackupError(null);
     try {
-      // A chunk that arrived after a failed stop may still be on its way into
-      // this backup; the retry must not build its recording without it.
-      await recordingLifecycle.settleLateWrites(current.id);
       const latest =
         (await browserRecordingBackupStore.getBackup(current.id)) ?? current;
       diagnosticContext.recordingToken = latest.recordingToken;
@@ -1902,7 +1899,7 @@ function RoomContent({
     } finally {
       setBackupAction("idle");
     }
-  }, [backupAction, recordingLifecycle, setRecoveryBackupSync, showNotification]);
+  }, [backupAction, setRecoveryBackupSync, showNotification]);
 
   const handleDownloadLocalBackup = useCallback(async () => {
     if (backupAction !== "idle") return;
