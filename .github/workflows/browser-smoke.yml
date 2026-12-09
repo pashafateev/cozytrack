@@ -47,6 +47,7 @@ on:
       - "src/lib/transport/**"
       - "src/lib/upload*.ts"
       - "tests/browser/**"
+      - "tests/recorder-browser/**"
   push:
     branches:
       - main
@@ -95,6 +96,7 @@ on:
       - "src/lib/transport/**"
       - "src/lib/upload*.ts"
       - "tests/browser/**"
+      - "tests/recorder-browser/**"
 
 permissions:
   contents: read

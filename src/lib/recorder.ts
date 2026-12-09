@@ -35,6 +35,7 @@ export class CozyRecorder {
   private allChunks: Blob[] = [];
   private mimeType: string;
   private stopEventFired = false;
+  private recorderError: Error | null = null;
   private stopWaiters: StopWaiter[] = [];
 
   constructor(
@@ -57,6 +58,7 @@ export class CozyRecorder {
     this.chunkIndex = 0;
     this.allChunks = [];
     this.stopEventFired = false;
+    this.recorderError = null;
 
     const recorder = this.createNativeRecorder();
     if (recorder.mimeType) this.mimeType = recorder.mimeType;
@@ -64,6 +66,9 @@ export class CozyRecorder {
     recorder.addEventListener("dataavailable", (event) => {
       const data = (event as BlobEvent).data;
       if (!data || data.size === 0) return;
+      // Some browsers only reveal the container they chose once data flows;
+      // the first chunk is the authority on what was actually recorded.
+      if (this.allChunks.length === 0 && data.type) this.mimeType = data.type;
       this.allChunks.push(data);
       const idx = this.chunkIndex++;
       for (const cb of this.chunkCallbacks) {
@@ -72,8 +77,15 @@ export class CozyRecorder {
     });
     recorder.addEventListener("error", (event) => {
       // By spec the recorder stops itself after an error: the remaining data
-      // and the `stop` event still follow, so stop() settles through them.
-      console.error("MediaRecorder error:", (event as ErrorEvent).error ?? event);
+      // and the `stop` event still follow, so the chunk pipeline (uploads and
+      // local backup) receives everything that was captured. The take is cut
+      // short though, so stop() rejects rather than hand back a truncated
+      // recording as if it were complete.
+      const cause = (event as ErrorEvent).error ?? event;
+      console.error("MediaRecorder error:", cause);
+      this.recorderError ??= new Error("Recorder error ended the recording early", {
+        cause,
+      });
     });
     recorder.addEventListener("stop", () => {
       this.stopEventFired = true;
@@ -81,7 +93,8 @@ export class CozyRecorder {
       this.stopWaiters = [];
       for (const waiter of waiters) {
         clearTimeout(waiter.timer);
-        waiter.resolve(this.getBlob());
+        if (this.recorderError) waiter.reject(this.recorderError);
+        else waiter.resolve(this.getBlob());
       }
     });
 
@@ -99,7 +112,8 @@ export class CozyRecorder {
       // The recorder already ended (input track ended, recorder error, or an
       // earlier stop()): everything it will ever emit has been collected.
       if (this.stopEventFired) {
-        resolve(this.getBlob());
+        if (this.recorderError) reject(this.recorderError);
+        else resolve(this.getBlob());
         return;
       }
 

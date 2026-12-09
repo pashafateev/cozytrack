@@ -342,10 +342,12 @@ export class RecordingLifecycleController {
     try {
       // Stop every recorder independently — one channel dying mid-stop must
       // not cost the sibling its capture.
+      // Stamped before waiting on any recorder: a slot's duration must not
+      // include however long it, or a sibling, takes to deliver its stop.
+      const stopRequestedAtMs = this.now();
       const stopResults = await Promise.allSettled(
         slots.map((slot) => slot.recorder.stop()),
       );
-      const stoppedAtMs = this.now();
       // Recording is done: freeze the progress denominator (the final merged
       // blobs below still grow it explicitly).
       this.deps.tracker.freezeRecorded();
@@ -365,7 +367,7 @@ export class RecordingLifecycleController {
           return this.finalizeSlot(
             slot,
             stopResult.value,
-            stoppedAtMs - slot.startedAtMs,
+            stopRequestedAtMs - slot.startedAtMs,
           );
         }),
       );
@@ -514,6 +516,7 @@ export class RecordingLifecycleController {
   private async rollbackPartialStart(started: SlotState[]): Promise<void> {
     if (started.length === 0) return;
     this.deps.tracker.freezeRecorded();
+    const stopRequestedAtMs = this.now();
     await Promise.allSettled(
       started.map(async (slot) => {
         let blob: Blob | null = null;
@@ -529,7 +532,11 @@ export class RecordingLifecycleController {
           await this.handleSlotFailure(slot, stopErr);
         }
         if (blob) {
-          await this.finalizeSlot(slot, blob, this.now() - slot.startedAtMs);
+          await this.finalizeSlot(
+            slot,
+            blob,
+            stopRequestedAtMs - slot.startedAtMs,
+          );
         }
       }),
     );
