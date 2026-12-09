@@ -158,6 +158,12 @@ export interface RecordingLifecycleCallbacks {
   onBackupError?(message: string | null): void;
   /** A slot's local backup could not be initialized; recording continues remote-only. */
   onBackupUnavailable?(spec: RecordingSlotSpec): void;
+  /**
+   * A slot's recorder stopped on its own while the take was active (its input
+   * track ended, or the recorder failed). That channel is no longer capturing;
+   * siblings are unaffected. Fired once per slot.
+   */
+  onRecorderEnded?(spec: RecordingSlotSpec): void;
   /** Structured timing diagnostics (issue #7's ?timing=1 instrumentation). */
   onTiming?(event: Record<string, unknown>): void;
 }
@@ -219,6 +225,11 @@ type SlotState = {
   startedAtMs: number;
   /** Stamped if the recorder ended on its own, before stop was requested. */
   endedAtMs: number | null;
+  /**
+   * Set once the slot's stop has failed. Its recorder may still deliver a
+   * chunk later; by then the shared upload tracker can belong to another take.
+   */
+  closed: boolean;
 };
 
 /** Tags a start failure with the pipeline stage that caused it. */
@@ -360,6 +371,7 @@ export class RecordingLifecycleController {
         slots.map((slot, index) => {
           const stopResult = stopResults[index];
           if (stopResult.status === "rejected") {
+            slot.closed = true;
             console.error(
               `Failed to stop recorder for slot ${slot.key}:`,
               stopResult.reason,
@@ -461,10 +473,13 @@ export class RecordingLifecycleController {
       backupId,
       startedAtMs: 0,
       endedAtMs: null,
+      closed: false,
     };
     recorder.onChunk((chunk, index) => this.handleChunk(slot, chunk, index));
     recorder.onEnded?.(() => {
-      slot.endedAtMs ??= this.now();
+      if (slot.endedAtMs !== null) return;
+      slot.endedAtMs = this.now();
+      this.deps.callbacks?.onRecorderEnded?.(spec);
     });
 
     slot.startedAtMs = this.now();
@@ -532,6 +547,7 @@ export class RecordingLifecycleController {
         try {
           blob = await slot.recorder.stop();
         } catch (stopErr) {
+          slot.closed = true;
           console.error("Failed to stop partial slot recorder:", stopErr);
           // No blob to finalize, but data may already be at risk (uploaded
           // chunks + local backup), so the server track deliberately stays
@@ -559,6 +575,10 @@ export class RecordingLifecycleController {
   // ---- Chunk pipeline ----
 
   private handleChunk(slot: SlotState, chunk: Blob, index: number): void {
+    if (slot.closed) {
+      this.keepLateChunk(slot, chunk, index);
+      return;
+    }
     const byteLength = chunk.size;
     this.deps.tracker.onChunkRecorded(byteLength);
     this.deps.callbacks?.onTiming?.({
@@ -645,6 +665,28 @@ export class RecordingLifecycleController {
     })();
 
     void this.deps.tracker.trackUpload(byteLength, uploadPromise);
+  }
+
+  /**
+   * A chunk from a slot whose stop already failed. The slot's backup is being
+   * kept for recovery, so the chunk is added to it. It is not uploaded or
+   * counted: the upload tracker is shared, and may by now be tracking a new
+   * take that this audio is no part of.
+   */
+  private keepLateChunk(slot: SlotState, chunk: Blob, index: number): void {
+    if (!slot.backupId) return;
+    void this.deps.backupStore
+      .saveChunk({
+        sessionId: this.deps.sessionId,
+        trackId: slot.trackId,
+        segmentId: slot.segmentId,
+        chunkIndex: index,
+        chunk,
+        capturedAt: new Date(),
+      })
+      .catch((backupErr) => {
+        console.error("Failed to keep late recording chunk in local backup:", backupErr);
+      });
   }
 
   // ---- Stop pipeline ----
