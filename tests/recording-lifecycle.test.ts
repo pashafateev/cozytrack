@@ -50,6 +50,7 @@ class FakeRecorder implements RecorderLike {
   startGate: Promise<void> | null = null;
   startError: Error | null = null;
   stopError: Error | null = null;
+  stopGate: Promise<void> | null = null;
   stopBlob = new Blob(["final-recording"], { type: "audio/webm" });
 
   onChunk(callback: (chunk: Blob, index: number) => void): void {
@@ -65,6 +66,7 @@ class FakeRecorder implements RecorderLike {
 
   async stop(): Promise<Blob> {
     this.stopped = true;
+    if (this.stopGate) await this.stopGate;
     if (this.stopError) throw this.stopError;
     return this.stopBlob;
   }
@@ -1024,3 +1026,31 @@ describe("RecordingLifecycleController stop", () => {
     expect(h.tracker.reset).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("RecordingLifecycleController slot durations", () => {
+  it("does not charge a healthy slot for the time a sibling's recorder took to stop", async () => {
+    const h = makeHarness();
+    await h.controller.start([slotSpec(1), slotSpec(2)], START_OPTS);
+    h.advance(60_000);
+
+    // Channel 2's recorder never delivers its stop event and only gives up
+    // 30 s later; channel 1 stops at once.
+    const stuck = deferred<void>();
+    h.recorders[1].stopGate = stuck.promise;
+    h.recorders[1].stopError = new Error("MediaRecorder stop event did not arrive");
+    const stopping = h.controller.stop();
+    await settle();
+    h.advance(30_000);
+    stuck.resolve();
+    await stopping;
+
+    const completions = h.uploadApi.completeUpload.mock.calls.map((call) => ({
+      trackId: call[1],
+      durationMs: call[2],
+    }));
+    expect(completions).toEqual([
+      { trackId: "track-host-local-ch-1", durationMs: 60_000 },
+    ]);
+  });
+});
+

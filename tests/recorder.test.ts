@@ -10,6 +10,9 @@ class FakeMediaRecorder {
   static finalDataDelayMs = 0;
   static finalData = "tail";
   static neverFiresStop = false;
+  // Some browsers report the chosen container only once recording starts.
+  static mimeTypeBeforeStart: string | null = null;
+  static chunkMimeType: string | null = null;
   static isTypeSupported(): boolean {
     return true;
   }
@@ -28,7 +31,10 @@ class FakeMediaRecorder {
     readonly stream: MediaStream,
     options?: { mimeType?: string },
   ) {
-    this.mimeType = options?.mimeType ?? "audio/webm;codecs=opus";
+    this.mimeType =
+      FakeMediaRecorder.mimeTypeBeforeStart ??
+      options?.mimeType ??
+      "audio/webm;codecs=opus";
     FakeMediaRecorder.instances.push(this);
   }
 
@@ -50,7 +56,9 @@ class FakeMediaRecorder {
   emitData(text: string): void {
     const event = new Event("dataavailable");
     Object.defineProperty(event, "data", {
-      value: new Blob([text], { type: this.mimeType }),
+      value: new Blob([text], {
+        type: FakeMediaRecorder.chunkMimeType ?? this.mimeType,
+      }),
     });
     this.deliver(event);
   }
@@ -92,6 +100,8 @@ describe("CozyRecorder", () => {
     FakeMediaRecorder.finalDataDelayMs = 0;
     FakeMediaRecorder.finalData = "tail";
     FakeMediaRecorder.neverFiresStop = false;
+    FakeMediaRecorder.mimeTypeBeforeStart = null;
+    FakeMediaRecorder.chunkMimeType = null;
     vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
   });
 
@@ -179,6 +189,60 @@ describe("CozyRecorder", () => {
     await vi.advanceTimersByTimeAsync(60_000);
 
     expect(await outcome).toMatch(/stop event/i);
+  });
+
+  it("rejects stop() after a recorder error, once the remaining data has been delivered", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const recorder = new CozyRecorder(fakeStream());
+    const chunks: string[] = [];
+    recorder.onChunk((chunk) => {
+      void chunk.text().then((text) => chunks.push(text));
+    });
+    await recorder.start(5000);
+    const native = FakeMediaRecorder.instances[0];
+    native.emitData("head-");
+    // The encoder fails mid-take: error, then the remaining data, then stop,
+    // all before the user asks to stop.
+    native.emit("error");
+    native.stop();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // A truncated take must not be published as a clean one: the slot has to
+    // go down the recovery path, with every chunk already handed to it.
+    await expect(recorder.stop()).rejects.toThrow(/recorder error/i);
+    expect(chunks).toEqual(["head-", "tail"]);
+  });
+
+  it("rejects a pending stop() when the recorder errors while stopping", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    FakeMediaRecorder.finalDataDelayMs = 500;
+    const recorder = new CozyRecorder(fakeStream());
+    await recorder.start(5000);
+    const native = FakeMediaRecorder.instances[0];
+
+    const outcome = recorder.stop().then(
+      () => "resolved",
+      (error: Error) => error.message,
+    );
+    native.emit("error");
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(await outcome).toMatch(/recorder error/i);
+  });
+
+  it("labels the final blob with the container the recorder actually produced", async () => {
+    // The requested WebM type is unsupported, and the browser only reveals
+    // that it chose MP4 once data arrives.
+    FakeMediaRecorder.mimeTypeBeforeStart = "";
+    FakeMediaRecorder.chunkMimeType = "audio/mp4";
+    const recorder = new CozyRecorder(fakeStream());
+    await recorder.start(5000);
+    FakeMediaRecorder.instances[0].emitData("head-");
+
+    const stopped = recorder.stop();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect((await stopped).type).toBe("audio/mp4");
   });
 
   it("rejects stop() before start()", async () => {
