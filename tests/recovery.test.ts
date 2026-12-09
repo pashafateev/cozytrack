@@ -993,6 +993,24 @@ describe("recoverInterruptedTrackSegments", () => {
     });
   });
 
+  it("withdraws the rebuilt-from-chunks marker when the stitched file was never stored", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    seedTrack({ status: "recording" });
+    seedSegment({ id: "t1", segmentIndex: 0, status: "recording" });
+    seedSegment({ id: "seg-2", segmentIndex: 1, status: "complete", durationMs: 5000 });
+    putS3("sessions/s1/tracks/t1/0.webm", new Uint8Array([0xaa, 0xaa]));
+    // Storage rejects the write: no stitched file exists.
+    vi.mocked(putObjectBytes).mockRejectedValueOnce(new Error("storage unavailable"));
+
+    await recoverInterruptedTrackSegments("t1", 1).catch(() => undefined);
+
+    // The browser can still upload and complete this segment itself, and its
+    // file must not then be reported as rebuilt.
+    expect(
+      (segmentStore.get("t1") as { recoveredFromChunks?: boolean }).recoveredFromChunks,
+    ).toBe(false);
+  });
+
   it("records that a segment is rebuilt from chunks before the stitched file exists", async () => {
     seedTrack({ status: "recording" });
     seedSegment({ id: "t1", segmentIndex: 0, status: "recording" });

@@ -251,6 +251,26 @@ describe("malformed container boundaries", () => {
     expect(reader.atElementBoundary).toBe(false);
   });
 
+  it("rejects a block too short to hold its own header", () => {
+    // One good packet, then a SimpleBlock declaring a 2-byte payload: not
+    // enough for a track number, a timestamp and flags. The stream still ends
+    // on an element boundary, but it is not a sound recording.
+    const reader = new WebmTimelineReader();
+    reader.push(
+      new Uint8Array([
+        ...EBML_HEADER,
+        ...SEGMENT_UNKNOWN,
+        ...CLUSTER_UNKNOWN,
+        ...TIMESTAMP_ZERO,
+        ...block(0),
+        0xa3, 0x82, 0x81, 0x00,
+      ]),
+    );
+
+    expect(reader.invalid).toBe(true);
+    expect(reader.atElementBoundary).toBe(false);
+  });
+
   it("accepts a sized cluster followed by a sibling in an unknown-size segment", () => {
     const first = [...TIMESTAMP_ZERO, ...block(0)];
     const reader = new WebmTimelineReader();
