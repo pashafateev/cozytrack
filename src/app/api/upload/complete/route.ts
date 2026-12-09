@@ -174,8 +174,22 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
             { status: 409 },
           );
         }
-        // Completed concurrently: that completion's figures stand, and this
-        // request continues as a retry of an already-complete segment.
+        // Completed concurrently. If that was another request from the
+        // recorder, its figures stand. If it was recovery, which knows
+        // neither the duration nor the capture stats, the row has no duration
+        // yet: fill in what only this request has, or it is lost for good.
+        try {
+          await db.trackSegment.update({
+            where: { id: segmentId, status: "complete", durationMs: null },
+            data: {
+              durationMs: durationMs ?? null,
+              ...(captureStats ?? {}),
+              ...measured,
+            },
+          });
+        } catch (fillError) {
+          if ((fillError as { code?: string })?.code !== "P2025") throw fillError;
+        }
       }
     }
 

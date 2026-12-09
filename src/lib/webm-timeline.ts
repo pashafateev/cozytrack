@@ -120,6 +120,9 @@ export class WebmTimelineReader {
   // Furthest end any sized container has declared. The stream is whole only
   // once it has been read at least this far.
   private declaredEnd = 0;
+  // Ends of the sized containers currently open, innermost last. No element
+  // may run past the end of the container it sits in.
+  private openEnds: number[] = [];
   private started: boolean;
   private timestampScaleNs: number;
   private clusterTimestamp: number | null = null;
@@ -212,11 +215,25 @@ export class WebmTimelineReader {
         this.started = true;
       }
 
+      // Close every sized container this element starts at or after, then
+      // hold it to the end of the one it is inside.
+      const elementStart = this.offset + pos;
+      while (
+        this.openEnds.length > 0 &&
+        elementStart >= this.openEnds[this.openEnds.length - 1]!
+      ) {
+        this.openEnds.pop();
+      }
+      const parentEnd = this.openEnds[this.openEnds.length - 1];
+      const elementEnd = elementStart + headerLength + (unknownSize ? 0 : size);
+      if (parentEnd !== undefined && elementEnd > parentEnd) return this.fail(pos);
+
       if (CONTAINERS.has(id)) {
         if (id === ID_CLUSTER) this.clusterTimestamp = null;
         pos += headerLength;
         if (!unknownSize) {
-          this.declaredEnd = Math.max(this.declaredEnd, this.offset + pos + size);
+          this.openEnds.push(elementEnd);
+          this.declaredEnd = Math.max(this.declaredEnd, elementEnd);
         }
         continue;
       }
