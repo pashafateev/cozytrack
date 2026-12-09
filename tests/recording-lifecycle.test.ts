@@ -1147,8 +1147,33 @@ describe("RecordingLifecycleController recorder end reasons", () => {
       "token-primary",
       "segment-primary",
     );
-    // The host is told.
-    expect(h.backupStore.markBackupFailed).toHaveBeenCalledTimes(1);
+    // The host is told, without an empty backup being put up for recovery.
+    expect(h.events.errors.at(-1)).toBe("No recording data was captured");
+    expect(h.backupStore.markBackupFailed).not.toHaveBeenCalled();
+    expect(h.events.recovery.at(-1)).toBeNull();
+  });
+
+  it("does not let an empty slot hide a sibling's recoverable backup", async () => {
+    const h = makeHarness();
+    await h.controller.start([slotSpec(1), slotSpec(2)], START_OPTS);
+    h.advance(10_000);
+    // Channel 1 has audio but its stop fails: its backup is kept for recovery.
+    h.recorders[0].stopError = new Error("MediaRecorder stop event did not arrive");
+    // Channel 2 captured nothing at all.
+    h.recorders[1].stopError = Object.assign(new Error("No recording data was captured"), {
+      name: "NoRecordingDataError",
+    });
+
+    await h.controller.stop();
+
+    // The studio shows one backup: it must be the one with something in it.
+    expect(h.events.recovery.at(-1)).toMatchObject({
+      id: "session-1:segment-host-local-ch-1",
+      state: "failed",
+    });
+    expect(
+      h.events.recovery.some((m) => m?.id === "session-1:segment-host-local-ch-2" && m.state === "failed"),
+    ).toBe(false);
   });
 });
 
