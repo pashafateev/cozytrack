@@ -59,6 +59,10 @@ const CLUSTER_ID_BYTES = [0x1f, 0x43, 0xb6, 0x75];
 // is skipped rather than buffered.
 const MAX_LEAF_BYTES = 4 * 1024 * 1024;
 const DEFAULT_TIMESTAMP_SCALE_NS = 1_000_000;
+// The containers this reader enters nest three deep in a real file
+// (Segment > Cluster > BlockGroup). Anything much deeper is not WebM, and
+// would otherwise let a crafted file grow the open-container list forever.
+const MAX_OPEN_CONTAINERS = 8;
 // A genuine cluster start parses the rest of the tail once; this leaves room
 // for a few false candidates before it.
 const TAIL_PARSE_BUDGET_FACTOR = 4;
@@ -232,6 +236,7 @@ export class WebmTimelineReader {
         if (id === ID_CLUSTER) this.clusterTimestamp = null;
         pos += headerLength;
         if (!unknownSize) {
+          if (this.openEnds.length >= MAX_OPEN_CONTAINERS) return this.fail(pos);
           this.openEnds.push(elementEnd);
           this.declaredEnd = Math.max(this.declaredEnd, elementEnd);
         }

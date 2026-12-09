@@ -231,12 +231,20 @@ describe("container nesting", () => {
     // Real files nest the containers this reader enters three deep at most.
     // A crafted file can open sized containers without end; each one would
     // otherwise be remembered until the stream is over.
-    const nested = [0xa0, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff];
+    // Each container sits wholly inside the one before: 9 bytes of header,
+    // and a declared size 9 bytes smaller than its parent's.
+    const nested = (depth: number) => {
+      const size = 0x10000000 - depth * 9;
+      return [
+        0xa0, 0x01, 0x00, 0x00, 0x00,
+        (size >>> 24) & 0xff, (size >>> 16) & 0xff, (size >>> 8) & 0xff, size & 0xff,
+      ];
+    };
     const reader = new WebmTimelineReader();
     reader.push(new Uint8Array([...EBML_HEADER, ...SEGMENT_UNKNOWN]));
     let pushes = 0;
     while (!reader.invalid && pushes < 1000) {
-      reader.push(new Uint8Array(nested));
+      reader.push(new Uint8Array(nested(pushes)));
       pushes += 1;
     }
 

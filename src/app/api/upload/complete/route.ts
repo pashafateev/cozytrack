@@ -176,17 +176,33 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         }
         // Completed concurrently. If that was another request from the
         // recorder, its figures stand. If it was recovery, which knows
-        // neither the duration nor the capture stats, the row has no duration
-        // yet: fill in what only this request has, or it is lost for good.
+        // neither the duration nor the capture stats, the row carries none
+        // of them: fill in what only this request has, or it is lost for
+        // good. The filter requires every recorder-supplied column to be
+        // empty, and only this request's non-null values are written, so
+        // nothing an earlier request saved can be overwritten or blanked.
+        const fill = Object.fromEntries(
+          Object.entries({
+            durationMs: durationMs ?? null,
+            ...(captureStats ?? {}),
+            ...measured,
+          }).filter(([, value]) => value !== null && value !== undefined),
+        );
         try {
-          await db.trackSegment.update({
-            where: { id: segmentId, status: "complete", durationMs: null },
-            data: {
-              durationMs: durationMs ?? null,
-              ...(captureStats ?? {}),
-              ...measured,
-            },
-          });
+          if (Object.keys(fill).length > 0) {
+            await db.trackSegment.update({
+              where: {
+                id: segmentId,
+                status: "complete",
+                durationMs: null,
+                captureWallDurationMs: null,
+                driftSampleCount: null,
+                recorderUserAgent: null,
+                encodedMediaDurationMs: null,
+              },
+              data: fill,
+            });
+          }
         } catch (fillError) {
           if ((fillError as { code?: string })?.code !== "P2025") throw fillError;
         }
