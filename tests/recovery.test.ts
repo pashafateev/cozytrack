@@ -962,6 +962,37 @@ describe("recoverInterruptedTrackSegments", () => {
     });
   });
 
+  it("has already cleared upload-bound figures if recovery dies right after writing the stitched file", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    seedTrack({ status: "recording" });
+    seedSegment({
+      id: "t1",
+      segmentIndex: 0,
+      status: "recording",
+      encodedMediaDurationMs: 4_617_578,
+      driftPpm: -520,
+      driftStdErrPpm: 2,
+    } as never);
+    seedSegment({ id: "seg-2", segmentIndex: 1, status: "complete", durationMs: 5000 });
+    putS3("sessions/s1/tracks/t1/0.webm", new Uint8Array([0xaa, 0xaa]));
+    // The stitched file is stored, and then the request dies.
+    vi.mocked(putObjectBytes).mockImplementationOnce(async (key, bytes) => {
+      s3Objects.set(key, bytes);
+      throw new Error("function timed out");
+    });
+
+    await recoverInterruptedTrackSegments("t1", 1).catch(() => undefined);
+
+    // Nothing describing the browser's upload is left to be read against a
+    // file that is no longer that upload.
+    expect(segmentStore.get("t1")).toMatchObject({
+      recoveredFromChunks: true,
+      encodedMediaDurationMs: null,
+      driftPpm: null,
+      driftStdErrPpm: null,
+    });
+  });
+
   it("records that a segment is rebuilt from chunks before the stitched file exists", async () => {
     seedTrack({ status: "recording" });
     seedSegment({ id: "t1", segmentIndex: 0, status: "recording" });
