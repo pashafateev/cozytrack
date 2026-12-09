@@ -43,6 +43,36 @@ const RECORDER_FIGURES_SELECT = {
   encoderFamily: true,
 } as const;
 
+/**
+ * Recomputes a complete track's duration as the sum of its complete
+ * segments, the same rule materialization uses, when every one of them has a
+ * duration and the stored total differs. Returns the updated track, or null
+ * when nothing changed. Best effort: it never fails the request.
+ */
+async function refreshTrackDuration(
+  trackId: string,
+  currentDurationMs: number | null,
+  segments: Array<{ status: string; durationMs: number | null }>,
+) {
+  const complete = segments.filter((segment) => segment.status === "complete");
+  if (complete.length === 0) return null;
+  if (complete.some((segment) => segment.durationMs === null)) return null;
+  const total = complete.reduce((sum, segment) => sum + segment.durationMs!, 0);
+  if (total === currentDurationMs) return null;
+  try {
+    const updated = await db.track.updateMany({
+      where: { id: trackId, status: "complete" },
+      data: { durationMs: total },
+    });
+    if (updated.count === 0) return null;
+    return await db.track.findUnique({ where: { id: trackId } });
+  } catch (error) {
+    // A retry of an already-complete track must keep succeeding.
+    console.error(`[complete] track=${trackId} could not refresh its duration:`, error);
+    return null;
+  }
+}
+
 type Measured = {
   encodedMediaDurationMs?: number | null;
   encoderFamily?: string | null;
@@ -383,7 +413,15 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     // before invalidating/rematerializing the stale logical artifact.
     if (alreadyComplete && !recoveredStoppedTake) {
       diagnostics.outcome = "already_exists";
-      return NextResponse.json(existingTrack);
+      // A late completion may just have given a segment its duration. The
+      // track's total is otherwise only recomputed by materialization, which
+      // this path does not run.
+      const refreshed = await refreshTrackDuration(
+        trackId,
+        existingTrack.durationMs,
+        segments,
+      );
+      return NextResponse.json(refreshed ?? existingTrack);
     }
 
     let track;
