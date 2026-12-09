@@ -9,6 +9,7 @@ class FakeMediaRecorder {
   static instances: FakeMediaRecorder[] = [];
   static finalDataDelayMs = 0;
   static finalData = "tail";
+  static neverFiresStop = false;
   static isTypeSupported(): boolean {
     return true;
   }
@@ -39,6 +40,7 @@ class FakeMediaRecorder {
   stop(): void {
     if (this.state === "inactive") return;
     this.state = "inactive";
+    if (FakeMediaRecorder.neverFiresStop) return;
     setTimeout(() => {
       this.emitData(FakeMediaRecorder.finalData);
       this.emit("stop");
@@ -89,6 +91,7 @@ describe("CozyRecorder", () => {
     FakeMediaRecorder.instances = [];
     FakeMediaRecorder.finalDataDelayMs = 0;
     FakeMediaRecorder.finalData = "tail";
+    FakeMediaRecorder.neverFiresStop = false;
     vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
   });
 
@@ -132,5 +135,54 @@ describe("CozyRecorder", () => {
     await vi.advanceTimersByTimeAsync(1);
     await stopped;
     expect(settled).toBe(true);
+  });
+
+  it("resolves stop() with everything captured when the recorder already ended on its own", async () => {
+    const recorder = new CozyRecorder(fakeStream());
+    await recorder.start(5000);
+    const native = FakeMediaRecorder.instances[0];
+    native.emitData("head-");
+    // e.g. the input track ended: the browser stops the recorder itself.
+    native.stop();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const blob = await recorder.stop();
+
+    expect(await blob.text()).toBe("head-tail");
+  });
+
+  it("skips empty chunks", async () => {
+    const recorder = new CozyRecorder(fakeStream());
+    const indexes: number[] = [];
+    recorder.onChunk((_chunk, index) => indexes.push(index));
+    await recorder.start(5000);
+    const native = FakeMediaRecorder.instances[0];
+    native.emitData("");
+    native.emitData("head-");
+
+    const stopped = recorder.stop();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(await (await stopped).text()).toBe("head-tail");
+    expect(indexes).toEqual([0, 1]);
+  });
+
+  it("rejects stop() instead of hanging when the stop event never arrives", async () => {
+    FakeMediaRecorder.neverFiresStop = true;
+    const recorder = new CozyRecorder(fakeStream());
+    await recorder.start(5000);
+
+    const outcome = recorder.stop().then(
+      () => "resolved",
+      (error: Error) => error.message,
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(await outcome).toMatch(/stop event/i);
+  });
+
+  it("rejects stop() before start()", async () => {
+    const recorder = new CozyRecorder(fakeStream());
+    await expect(recorder.stop()).rejects.toThrow("Recorder not started");
   });
 });

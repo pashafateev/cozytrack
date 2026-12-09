@@ -2,26 +2,47 @@
 
 export type ChunkCallback = (chunk: Blob, index: number) => void;
 
-type RecorderInstance = {
-  startRecording: () => void;
-  stopRecording: (callback: () => void) => void;
-  getBlob: () => Blob;
+const DEFAULT_MIME_TYPE = "audio/webm;codecs=opus";
+const FALLBACK_MIME_TYPE = "audio/webm";
+
+/**
+ * How long stop() waits for the MediaRecorder `stop` event before rejecting.
+ * This is a failure path only: it never produces a recording. A rejected stop
+ * leaves the uploaded chunks and the local backup in place for recovery, which
+ * beats a studio that is stuck stopping forever.
+ */
+export const RECORDER_STOP_EVENT_TIMEOUT_MS = 30_000;
+
+type StopWaiter = {
+  resolve: (blob: Blob) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 };
 
+/**
+ * Thin wrapper around the native MediaRecorder.
+ *
+ * stop() resolves only after the recorder's `stop` event. By spec that event
+ * is fired after the final `dataavailable`, so the final blob always contains
+ * the tail of the take. Resolving any earlier (RecordRTC resolved on a fixed
+ * 100 ms timer) drops up to one timeslice of audio — see issue #216.
+ */
 export class CozyRecorder {
-  private recorder: RecorderInstance | null = null;
+  private recorder: MediaRecorder | null = null;
   private stream: MediaStream;
   private chunkCallbacks: ChunkCallback[] = [];
   private chunkIndex = 0;
   private allChunks: Blob[] = [];
   private mimeType: string;
+  private stopEventFired = false;
+  private stopWaiters: StopWaiter[] = [];
 
   constructor(
     stream: MediaStream,
     options?: { mimeType?: string; timeSlice?: number }
   ) {
     this.stream = stream;
-    this.mimeType = options?.mimeType ?? "audio/webm;codecs=opus";
+    this.mimeType = options?.mimeType ?? DEFAULT_MIME_TYPE;
   }
 
   onChunk(callback: ChunkCallback): void {
@@ -29,53 +50,101 @@ export class CozyRecorder {
   }
 
   async start(timeSlice = 5000): Promise<void> {
+    if (typeof MediaRecorder === "undefined") {
+      throw new Error("This browser does not support MediaRecorder");
+    }
+
     this.chunkIndex = 0;
     this.allChunks = [];
+    this.stopEventFired = false;
 
-    const { default: RecordRTC, MediaStreamRecorder } = await import("recordrtc");
+    const recorder = this.createNativeRecorder();
+    if (recorder.mimeType) this.mimeType = recorder.mimeType;
 
-    this.recorder = new RecordRTC(this.stream, {
-      type: "audio",
-      mimeType: this.mimeType as "audio/webm",
-      recorderType: MediaStreamRecorder,
-      timeSlice,
-      ondataavailable: (blob: Blob) => {
-        this.allChunks.push(blob);
-        const idx = this.chunkIndex++;
-        for (const cb of this.chunkCallbacks) {
-          cb(blob, idx);
-        }
-      },
+    recorder.addEventListener("dataavailable", (event) => {
+      const data = (event as BlobEvent).data;
+      if (!data || data.size === 0) return;
+      this.allChunks.push(data);
+      const idx = this.chunkIndex++;
+      for (const cb of this.chunkCallbacks) {
+        cb(data, idx);
+      }
+    });
+    recorder.addEventListener("error", (event) => {
+      // By spec the recorder stops itself after an error: the remaining data
+      // and the `stop` event still follow, so stop() settles through them.
+      console.error("MediaRecorder error:", (event as ErrorEvent).error ?? event);
+    });
+    recorder.addEventListener("stop", () => {
+      this.stopEventFired = true;
+      const waiters = this.stopWaiters;
+      this.stopWaiters = [];
+      for (const waiter of waiters) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(this.getBlob());
+      }
     });
 
-    this.recorder.startRecording();
+    this.recorder = recorder;
+    recorder.start(timeSlice);
   }
 
   stop(): Promise<Blob> {
     return new Promise((resolve, reject) => {
-      if (!this.recorder) {
+      const recorder = this.recorder;
+      if (!recorder) {
         reject(new Error("Recorder not started"));
         return;
       }
+      // The recorder already ended (input track ended, recorder error, or an
+      // earlier stop()): everything it will ever emit has been collected.
+      if (this.stopEventFired) {
+        resolve(this.getBlob());
+        return;
+      }
 
-      this.recorder.stopRecording(() => {
-        const blob = this.getBlob();
-        if (blob) {
-          resolve(blob);
-        } else {
-          reject(new Error("No recording data available"));
+      const waiter: StopWaiter = {
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          this.stopWaiters = this.stopWaiters.filter((w) => w !== waiter);
+          reject(
+            new Error(
+              `MediaRecorder stop event did not arrive within ${RECORDER_STOP_EVENT_TIMEOUT_MS} ms`,
+            ),
+          );
+        }, RECORDER_STOP_EVENT_TIMEOUT_MS),
+      };
+      this.stopWaiters.push(waiter);
+
+      if (recorder.state !== "inactive") {
+        try {
+          recorder.stop();
+        } catch (error) {
+          clearTimeout(waiter.timer);
+          this.stopWaiters = this.stopWaiters.filter((w) => w !== waiter);
+          reject(error instanceof Error ? error : new Error(String(error)));
         }
-      });
+      }
     });
   }
 
   getBlob(): Blob {
-    if (this.allChunks.length > 0) {
-      return new Blob(this.allChunks, { type: this.mimeType });
+    return new Blob(this.allChunks, { type: this.mimeType });
+  }
+
+  private createNativeRecorder(): MediaRecorder {
+    const supports = (type: string) =>
+      typeof MediaRecorder.isTypeSupported !== "function" ||
+      MediaRecorder.isTypeSupported(type);
+    const mimeType = [this.mimeType, FALLBACK_MIME_TYPE].find(supports);
+    if (mimeType) {
+      try {
+        return new MediaRecorder(this.stream, { mimeType });
+      } catch (error) {
+        console.warn("MediaRecorder rejected mimeType, using the default:", mimeType, error);
+      }
     }
-    if (this.recorder) {
-      return this.recorder.getBlob();
-    }
-    return new Blob([], { type: this.mimeType });
+    return new MediaRecorder(this.stream);
   }
 }
