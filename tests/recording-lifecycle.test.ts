@@ -1206,3 +1206,67 @@ describe("RecordingLifecycleController late chunks from a failed stop", () => {
   });
 });
 
+describe("RecordingLifecycleController late chunks and local recovery", () => {
+  it("refreshes the surfaced backup when the first chunk arrives after a timed-out stop", async () => {
+    const h = makeHarness();
+    await h.controller.start([primarySpec()], START_OPTS);
+    h.advance(10_000);
+    // Stop gives up before the recorder has delivered anything at all.
+    h.recorders[0].stopError = new Error("MediaRecorder stop event did not arrive");
+    await h.controller.stop();
+    expect(h.events.recovery.at(-1)).toMatchObject({ state: "failed", chunks: [] });
+
+    h.backupStore.saveChunk.mockResolvedValueOnce(
+      manifest({
+        id: "session-1:segment-primary",
+        segmentId: "segment-primary",
+        state: "failed",
+        chunks: [{ index: 0 }] as never,
+      }),
+    );
+    h.recorders[0].emit(new Blob(["late-first"]), 0);
+    await settle();
+
+    // The studio decides whether to offer retry and download from this
+    // manifest: it has to learn that there is now something to recover.
+    expect(h.events.recovery.at(-1)).toMatchObject({
+      id: "session-1:segment-primary",
+      chunks: [{ index: 0 }],
+    });
+  });
+
+  it("lets recovery wait for late writes that are still in flight", async () => {
+    const h = makeHarness();
+    await h.controller.start([primarySpec()], START_OPTS);
+    h.recorders[0].emit(new Blob(["chunk-0"]), 0);
+    await settle();
+    h.advance(10_000);
+    h.recorders[0].stopError = new Error("MediaRecorder stop event did not arrive");
+    await h.controller.stop();
+
+    // The tail arrives; its backup write is slow.
+    const slowWrite = deferred<RecordingBackupManifest>();
+    h.backupStore.saveChunk.mockReturnValueOnce(slowWrite.promise);
+    h.recorders[0].emit(new Blob(["late-tail"]), 1);
+
+    // A retry that starts now must not build its recording without the tail.
+    let settled = false;
+    const waiting = h.controller
+      .settleLateWrites("session-1:segment-primary")
+      .then(() => {
+        settled = true;
+      });
+    await settle();
+    expect(settled).toBe(false);
+
+    slowWrite.resolve(manifest({ id: "session-1:segment-primary", state: "failed" }));
+    await waiting;
+    expect(settled).toBe(true);
+  });
+
+  it("returns at once when a backup has no late writes", async () => {
+    const h = makeHarness();
+    await expect(h.controller.settleLateWrites("session-1:unknown")).resolves.toBeUndefined();
+  });
+});
+
