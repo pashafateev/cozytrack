@@ -288,6 +288,29 @@ describe("CaptureMeter", () => {
     });
   });
 
+  it("does not wait forever for a chunk that never finishes reading", async () => {
+    const time = clock();
+    const meter = new CaptureMeter({ now: time.now, finishTimeoutMs: 20 });
+    meter.markStarted();
+    time.set(15_000);
+    // A read that never settles. Measurement is optional; the upload's
+    // completion, which waits on finish(), is not.
+    const stuck = { arrayBuffer: () => new Promise<ArrayBuffer>(() => {}) } as unknown as Blob;
+    meter.observeChunk(stuck);
+    time.set(20_000);
+    meter.markStopRequested();
+
+    const stats = await meter.finish();
+
+    expect(stats).toMatchObject({
+      captureWallDurationMs: 10_000,
+      driftPpm: null,
+      driftStdErrPpm: null,
+      driftEndpointPpm: null,
+      driftSampleCount: 0,
+    });
+  });
+
   it("reports no capture duration when the recorder never started", async () => {
     const meter = new CaptureMeter({ now: () => 1 });
     expect((await meter.finish()).captureWallDurationMs).toBeNull();
