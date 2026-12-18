@@ -10,7 +10,7 @@ The product goal is simple: make it obvious what people are recording before the
 - Host-created recording sessions and a dashboard of past sessions.
 - Guest invite links scoped to one session.
 - Live audio preview through LiveKit.
-- Local microphone recording through RecordRTC.
+- Local microphone recording through the browser's native MediaRecorder.
 - VU meters, clipping indicators, mic monitoring, built-in mic warnings, and a mobile-browser warning.
 - Host-controlled start/stop; guests follow the host's recording lifecycle.
 - Chunked direct-to-S3 uploads through presigned URLs, plus browser-local recording backup for retry/recovery.
@@ -39,7 +39,7 @@ limits; individual track downloads remain available.
 
 ```text
 Browser
-  Local mic -> RecordRTC -> IndexedDB backup -> presigned S3 uploads
+  Local mic -> MediaRecorder -> IndexedDB backup -> presigned S3 uploads
   Live preview <-> LiveKit room
   Studio UI <-> Next.js API routes
 
@@ -80,7 +80,7 @@ Recording audio does not need to pass through the app server. The server authori
 - **Next.js 15** with App Router and TypeScript
 - **React 19**
 - **LiveKit** for live room audio
-- **RecordRTC** for browser-local recording
+- **MediaRecorder** (native) for browser-local recording
 - **PostgreSQL** with **Prisma**
 - **S3-compatible storage**: AWS S3 in production or MinIO locally
 - **Tailwind CSS**
@@ -337,6 +337,12 @@ npm run test:browser
 
 `npm run test:browser` starts local Docker services, provisions MinIO, pushes the Prisma schema, starts Next.js on port `3101`, signs in as the host with test-only credentials, records with Chromium's fake microphone, and verifies a complete track row plus a non-empty `recording.webm` object in MinIO.
 
+```bash
+npm run test:recorder-browser
+```
+
+`npm run test:recorder-browser` needs no services. It drives `src/lib/recorder.ts` in Chromium and WebKit against a synthetic tone, stops at several points inside the 5 s timeslice, and checks that the decoded duration of the final file is within 200 ms of the measured capture time. Install the browsers once with `npx playwright install chromium webkit`.
+
 ## Project Map
 
 ```text
@@ -355,7 +361,7 @@ src/app/
 
 src/lib/
   auth.ts                   Host, guest, invite, and upload JWT helpers
-  recorder.ts               RecordRTC wrapper
+  recorder.ts               MediaRecorder wrapper
   recording-backup*.ts      Browser backup and retry upload support
   recovery.ts               Server-side stuck-track recovery
   s3.ts                     S3/MinIO client and object-key helpers
