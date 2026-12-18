@@ -48,6 +48,10 @@ export type StoredCaptureStats = {
   recorderUserAgent: string | null;
 };
 
+// Reading a chunk's bytes takes milliseconds; this only bounds a read that
+// has hung.
+const FINISH_TIMEOUT_MS = 3_000;
+
 /**
  * Watches one recorder: stamps each chunk's arrival on the monotonic clock and
  * reads how much media time the recorder had encoded by then.
@@ -74,9 +78,17 @@ export class CaptureMeter {
   // and that offset is not captured audio.
   private mediaStartMs = 0;
 
-  constructor(options: { now: () => number; userAgent?: string | null }) {
+  private readonly finishTimeoutMs: number;
+
+  constructor(options: {
+    now: () => number;
+    userAgent?: string | null;
+    /** How long finish() waits for chunks still being read. */
+    finishTimeoutMs?: number;
+  }) {
     this.now = options.now;
     this.userAgent = options.userAgent ?? null;
+    this.finishTimeoutMs = options.finishTimeoutMs ?? FINISH_TIMEOUT_MS;
   }
 
   /** Call as soon as the recorder has started. */
@@ -116,7 +128,18 @@ export class CaptureMeter {
   }
 
   async finish(): Promise<CaptureStats> {
-    await this.queue;
+    // The upload's completion waits on this, and measurement is optional: a
+    // chunk read that never settles must cost the drift figures, not the
+    // completion.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = await Promise.race([
+      this.queue.then(() => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(true), this.finishTimeoutMs);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (timedOut) this.broken = true;
     const captureWallMs =
       this.startedAt === null
         ? null
