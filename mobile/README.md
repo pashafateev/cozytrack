@@ -39,6 +39,17 @@ dependency. Revalidate dispatcher behavior and single-source ownership before
 upgrading. React Native SDK globals do not provide a disk recorder or a
 WebM encoder automatically; the SDK's PCM `MediaRecorder` shim is not used.
 
+`patches/@livekit+react-native+3.1.0.patch` (applied by `postinstall`) opens the
+shared mic as `VOICE_RECOGNITION` with Android's hardware AEC/NS effects off, and
+`app.config.ts` uses LiveKit's `media` audio type instead of call mode. LiveKit's
+default (`VOICE_COMMUNICATION` in call mode) routes capture through the device's
+voice-call processing, which on a Galaxy A15 band-limited the local take to ~8 kHz
+and gated its noise floor. The take is therefore raw: no echo cancellation or noise
+suppression, so headphones are required and denoising belongs downstream. Any
+live-feed processing must use WebRTC's software APM, which runs after the recorder's
+tap. Creating or updating the patch under npm 12 needs
+`npm_config_allow_remote=all npx patch-package @livekit/react-native --exclude '^android/build/|package\.json$'`.
+
 The same guest protocol/interfaces can support later iOS work. **There is no iOS
 recorder, durable store, or acceptance claim in this change.**
 

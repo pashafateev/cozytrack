@@ -23,7 +23,10 @@ const config: ExpoConfig = {
   },
   plugins: [
     ["@livekit/react-native-expo-plugin", {
-      android: { audioType: "communication", enableScreenShareService: false },
+      // Normal (media) audio mode, not call mode: call mode routes the shared mic
+      // through the device's voice-call processing, which degrades the local take.
+      // See patches/@livekit+react-native+3.1.0.patch for the mic source.
+      android: { audioType: "media", enableScreenShareService: false },
     }],
     ["@config-plugins/react-native-webrtc", {
       cameraPermission: false,
