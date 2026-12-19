@@ -1,3 +1,4 @@
+import { SOURCE_BOUND_FIGURES_CLEARED } from "@/lib/capture-stats";
 import { db } from "@/lib/db";
 import { randomUUID } from "node:crypto";
 import { logServerUploadDiagnostic } from "@/lib/upload-diagnostics-server";
@@ -167,7 +168,18 @@ async function stitchSegmentChunks(input: {
   }
 
   const recordingKey = trackSegmentRecordingKey(sessionId, trackId, segmentId);
-  await putObjectBytes(recordingKey, merged.bytes);
+  // Marked before the stitched file exists, so nothing can read that file
+  // without also seeing that it is not the browser's own upload. Figures
+  // describing that upload are cleared in the same write: once the marker is
+  // set /complete will not store them again, so nothing is left to clear if
+  // this request dies after the storage write.
+  await db.trackSegment.updateMany({
+    where: { id: segmentId, trackId },
+    data: { recoveredFromChunks: true, ...SOURCE_BOUND_FIGURES_CLEARED },
+  });
+  await putStitchedFile(recordingKey, merged.bytes, segmentId, () =>
+    trackSegmentRecordingExists(sessionId, trackId, segmentId),
+  );
 
   // Keep the segment row in sync so later segment completions don't see it
   // as forever-pending; updateMany tolerates legacy tracks without rows.
@@ -217,6 +229,47 @@ export interface InterruptedTrackSegmentRecoveryResult {
 // that older attempts for the same participant are no longer active. Recover
 // any chunk-backed older attempts into immutable per-segment sources before
 // the caller materializes the logical track once.
+/**
+ * Writes a file stitched from chunk parts. The segment has already been
+ * marked `recoveredFromChunks`. If the write fails and no file was stored,
+ * the marker is withdrawn: the browser may still upload and complete the
+ * segment itself, and its intact file must not then be reported as rebuilt.
+ * If the store cannot say, or a file is there, the marker stays — a write can
+ * report failure after succeeding, and a stitched file must never be read as
+ * the browser's own.
+ */
+async function putStitchedFile(
+  key: string,
+  bytes: Uint8Array,
+  segmentId: string,
+  stored: () => Promise<boolean>,
+): Promise<void> {
+  try {
+    await putObjectBytes(key, bytes);
+  } catch (error) {
+    let fileStored = true;
+    try {
+      fileStored = await stored();
+    } catch {
+      // Unknown: keep the marker.
+    }
+    if (!fileStored) {
+      try {
+        await db.trackSegment.updateMany({
+          where: { id: segmentId },
+          data: { recoveredFromChunks: false },
+        });
+      } catch (resetError) {
+        console.error(
+          `[recovery] segment=${segmentId} could not withdraw its rebuilt marker:`,
+          resetError,
+        );
+      }
+    }
+    throw error;
+  }
+}
+
 export async function recoverInterruptedTrackSegments(
   trackId: string,
   beforeSegmentIndex: number,
@@ -313,7 +366,18 @@ export async function recoverInterruptedTrackSegments(
           // partial marker after this segment becomes complete.
           await persistPartial();
         }
-        await putObjectBytes(sourceKey, merged.bytes);
+        // Marked before the stitched file exists, so nothing can read that
+        // file without also seeing that it is not the browser's own upload.
+        // Figures describing that upload are cleared in the same write: once
+        // the marker is set /complete will not store them again, so nothing
+        // is left to clear if this request dies after the storage write.
+        await db.trackSegment.updateMany({
+          where: { id: segment.id },
+          data: { recoveredFromChunks: true, ...SOURCE_BOUND_FIGURES_CLEARED },
+        });
+        await putStitchedFile(sourceKey, merged.bytes, segment.id, () =>
+          trackSegmentSourceRecordingExists(track.sessionId, trackId, segment.id),
+        );
         recoveredBytes = merged.bytes.byteLength;
         sourceReady = true;
       }

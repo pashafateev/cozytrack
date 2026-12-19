@@ -5,6 +5,7 @@ import {
   type UploadDiagnosticContext,
 } from "@/lib/upload-diagnostics";
 import type { UploadDiagnosticEvent } from "@/lib/upload-diagnostic-event";
+import type { CaptureStats } from "@/lib/capture-stats";
 
 // Diagnostics are observational: failures must never affect recording/upload.
 function report(
@@ -202,6 +203,9 @@ export async function completeUpload(
   recordingToken?: string,
   segmentId?: string,
   diagnosticContext?: UploadDiagnosticContext,
+  // Recorder-side capture measurements (issue #142). Only the browser that
+  // recorded the segment has them; recovery completions omit them.
+  captureStats?: CaptureStats,
 ): Promise<void> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (recordingToken) {
@@ -212,7 +216,8 @@ export async function completeUpload(
     method: "POST",
     headers,
     body: JSON.stringify({ sessionId, trackId, durationMs, segmentId,
-      diagnosticAttemptId: diagnosticContext?.attemptId }),
+      diagnosticAttemptId: diagnosticContext?.attemptId,
+      ...(captureStats ? { captureStats } : {}) }),
   }, diagnosticContext, "complete");
 
   if (!res.ok) {

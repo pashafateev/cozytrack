@@ -11,6 +11,14 @@ const state = vi.hoisted(() => ({
   materializationStatus: "complete",
   authenticated: true,
 }));
+// Stored-file measurement has its own tests; here it reports "not measured".
+vi.mock("@/lib/recording-media", () => ({
+  measureSegmentRecording: async () => ({
+    encodedMediaDurationMs: null,
+    encoderFamily: null,
+  }),
+}));
+
 vi.mock("@/lib/db", () => ({ db: {
   track: { findUnique: async () => ({ ...state.track }) },
   trackSegment: {
