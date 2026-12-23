@@ -1,4 +1,4 @@
-import { AudioSession } from "@livekit/react-native";
+import { AndroidAudioTypePresets, AudioSession } from "@livekit/react-native";
 import { mediaDevices } from "@livekit/react-native-webrtc";
 import {
   LocalAudioTrack,
@@ -69,6 +69,11 @@ export class LiveKitConversation implements ConversationTransport {
       throw new Error("LiveKit requires a configured wss:// URL");
     }
     try {
+      // The session defaults to call mode, which records from the back mic at one
+      // low gain. app.config.ts audioType only covers playback, so set it here too.
+      await AudioSession.configureAudio({
+        android: { audioTypeOptions: AndroidAudioTypePresets.media },
+      });
       await AudioSession.startAudioSession();
       this.requireOpen();
       if (!this.track) {

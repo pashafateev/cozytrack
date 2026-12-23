@@ -40,11 +40,18 @@ upgrading. React Native SDK globals do not provide a disk recorder or a
 WebM encoder automatically; the SDK's PCM `MediaRecorder` shim is not used.
 
 `patches/@livekit+react-native+3.1.0.patch` (applied by `postinstall`) opens the
-shared mic as `VOICE_RECOGNITION` with Android's hardware AEC/NS effects off, and
-`app.config.ts` uses LiveKit's `media` audio type instead of call mode. LiveKit's
-default (`VOICE_COMMUNICATION` in call mode) routes capture through the device's
-voice-call processing, which on a Galaxy A15 band-limited the local take to ~8 kHz
-and gated its noise floor. The take is therefore raw: no echo cancellation or noise
+shared mic as `CAMCORDER` with Android's hardware AEC/NS effects off. Call mode has
+to be turned off in two places: `audioType: "media"` in `app.config.ts` (playback),
+and `AudioSession.configureAudio` in `src/native/conversation.ts` (the session, which
+otherwise defaults to call mode with speakerphone). On a Galaxy A15, call mode
+recorded from the back mic at one low gain for every source, about 23 dB quieter;
+the `VOICE_COMMUNICATION` source also band-limited the take and gated its noise
+floor. Other Android devices have not been measured.
+
+Unit tests guard both settings, but only a phone shows which mic Android really
+opens. After upgrading LiveKit or changing audio code, join a room in the app with
+the phone attached and run `scripts/check-android-mic.sh`.
+The take is therefore raw: no echo cancellation or noise
 suppression, so headphones are required and denoising belongs downstream. Any
 live-feed processing must use WebRTC's software APM, which runs after the recorder's
 tap. Creating or updating the patch under npm 12 needs

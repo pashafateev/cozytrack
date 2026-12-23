@@ -20,10 +20,24 @@ function setupAdmSource(): string {
   return source.slice(start, source.indexOf("\n    }\n", start));
 }
 
+// conversation.test.ts mocks LiveKit, so check the installed preset itself here.
+const livekitAudioSession = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "../node_modules/@livekit/react-native/src/audio/AudioSession.ts",
+);
+
 describe("Android capture path for local recording", () => {
-  it("opens the mic as VOICE_RECOGNITION, not the voice-call path", () => {
+  it("relies on a LiveKit media preset that really means normal audio mode", () => {
+    const source = readFileSync(livekitAudioSession, "utf8");
+    const presets = source.slice(source.indexOf("export const AndroidAudioTypePresets"));
+    const media = /\n  media: \{([^}]*)\}/.exec(presets)?.[1];
+    expect(media, "AndroidAudioTypePresets.media not found").toBeDefined();
+    expect(media).toContain("audioMode: 'normal'");
+  });
+
+  it("opens the mic as CAMCORDER, not the voice-call path", () => {
     const adm = setupAdmSource();
-    expect(adm).toContain(".setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)");
+    expect(adm).toContain(".setAudioSource(MediaRecorder.AudioSource.CAMCORDER)");
   });
 
   it("keeps Android's hardware echo/noise effects off the shared mic stream", () => {

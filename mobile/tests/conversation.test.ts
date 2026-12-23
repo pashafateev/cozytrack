@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mock = vi.hoisted(() => {
   const state = {
     source: { stop: vi.fn() },
+    configureAudio: vi.fn(async (_config: unknown) => {}),
     startSession: vi.fn(async () => {}),
     stopSession: vi.fn(async () => {}),
     getUserMedia: vi.fn<() => Promise<{
@@ -20,7 +21,12 @@ const mock = vi.hoisted(() => {
 });
 
 vi.mock("@livekit/react-native", () => ({
-  AudioSession: { startAudioSession: mock.startSession, stopAudioSession: mock.stopSession },
+  AndroidAudioTypePresets: { media: { audioMode: "normal" }, communication: { audioMode: "inCommunication" } },
+  AudioSession: {
+    configureAudio: mock.configureAudio,
+    startAudioSession: mock.startSession,
+    stopAudioSession: mock.stopSession,
+  },
 }));
 vi.mock("@livekit/react-native-webrtc", () => ({
   mediaDevices: { getUserMedia: mock.getUserMedia },
@@ -68,6 +74,22 @@ beforeEach(() => {
     getTracks: () => [mock.source],
     getAudioTracks: () => [mock.source],
   }));
+});
+
+describe("Android audio session", () => {
+  // LiveKit's AudioSession defaults to call mode with speakerphone, separately from
+  // app.config.ts audioType. On the Galaxy A15 that recorded from the back mic at
+  // one low gain (~23 dB quieter), whatever mic source was requested.
+  it("selects normal audio mode before the session and mic open", async () => {
+    await new LiveKitConversation(options).connect(endpoint);
+
+    expect(mock.configureAudio).toHaveBeenCalledExactlyOnceWith({
+      android: { audioTypeOptions: { audioMode: "normal" } },
+    });
+    const configured = mock.configureAudio.mock.invocationCallOrder[0];
+    expect(configured).toBeLessThan(mock.startSession.mock.invocationCallOrder[0]);
+    expect(configured).toBeLessThan(mock.getUserMedia.mock.invocationCallOrder[0]);
+  });
 });
 
 describe("native conversation ownership", () => {

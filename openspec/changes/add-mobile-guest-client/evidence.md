@@ -66,6 +66,28 @@ The strict core check command, from the repository root:
 roundtrips from Android, and physical-device tests were not run. No iOS build
 or recording was attempted.
 
+## Android mic level on a Galaxy A15 (2026-12-23)
+
+Device: SM-A156U1, Android 16. One sound file played from a Mac at a fixed volume,
+phone not moved between takes. Levels are dBFS from the uploaded track.
+
+| Session mode and source | Mic Android opened | Speech RMS | Peak |
+|---|---|---|---|
+| Call mode, `VOICE_RECOGNITION` (before) | back | -48.8 | -28.2 |
+| Normal mode, `VOICE_RECOGNITION` | bottom | -43.9 | -21.2 |
+| Normal mode, `MIC` | bottom | -25.5 | -5.6 |
+| Normal mode, `CAMCORDER` (chosen) | bottom and back | -26.0 | -10.9 |
+
+A real voice in the chosen setup measured -23 LUFS with a -1.1 dBFS peak. The
+listener judged it cleaner than `MIC`.
+
+Still open:
+
+- Other Android devices. Source gain and mic routing are vendor-specific, so the
+  same source may differ on, for example, a Pixel. Repeat this comparison there.
+- Echo when the guest uses the phone's speaker, now that call mode is off.
+- Distortion with a louder or closer speaker: peaks were already near full scale.
+
 ## Remaining acceptance matrix
 
 No row below is a passed device result. Populate device model/OS, dependency

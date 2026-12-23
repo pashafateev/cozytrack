@@ -25,6 +25,7 @@ const config: ExpoConfig = {
     ["@livekit/react-native-expo-plugin", {
       // Normal (media) audio mode, not call mode: call mode routes the shared mic
       // through the device's voice-call processing, which degrades the local take.
+      // This covers playback only; src/native/conversation.ts sets the session mode.
       // See patches/@livekit+react-native+3.1.0.patch for the mic source.
       android: { audioType: "media", enableScreenShareService: false },
     }],
