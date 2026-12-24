@@ -10,19 +10,36 @@ The product goal is simple: make it obvious what people are recording before the
 - Host-created recording sessions and a dashboard of past sessions.
 - Guest invite links scoped to one session.
 - Live audio preview through LiveKit.
-- Local microphone recording through RecordRTC.
+- Local microphone recording through the browser's native MediaRecorder.
 - VU meters, clipping indicators, mic monitoring, built-in mic warnings, and a mobile-browser warning.
 - Host-controlled start/stop; guests follow the host's recording lifecycle.
 - Chunked direct-to-S3 uploads through presigned URLs, plus browser-local recording backup for retry/recovery.
 - Session finalization once all tracks are complete, with per-track downloads.
-- External ingest endpoints for downstream tools such as podline's `sd ct-ingest`.
+- Download All Tracks bundles completed, available tracks into one ZIP in the browser.
+- External ingest endpoints for downstream tools such as podline's `pod ct-ingest`.
 - Cleanup scripts for processed sessions and orphaned S3 prefixes.
+
+### Bulk track downloads
+
+On a saved session, **Download All Tracks** downloads a ZIP with one recording per
+completed, available track. Unfinished and failed tracks, tracks without a recording
+key, and purged recordings are excluded; the page shows when only some tracks are
+available. Files are numbered and named for the participant, so repeated names or
+multiple takes remain distinct. If any selected recording cannot be fetched, the
+download fails rather than saving a silently incomplete ZIP.
+
+Audio is fetched directly from S3 using the existing host-only download API for
+authorization. The browser assembles the archive locally without recompressing the
+recordings or proxying audio through the app server. Keep the session page open
+until preparation finishes. The resulting archive is held as a browser Blob before
+the download starts, so very large sessions may exceed browser storage or memory
+limits; individual track downloads remain available.
 
 ## Architecture
 
 ```text
 Browser
-  Local mic -> RecordRTC -> IndexedDB backup -> presigned S3 uploads
+  Local mic -> MediaRecorder -> IndexedDB backup -> presigned S3 uploads
   Live preview <-> LiveKit room
   Studio UI <-> Next.js API routes
 
@@ -63,7 +80,7 @@ Recording audio does not need to pass through the app server. The server authori
 - **Next.js 15** with App Router and TypeScript
 - **React 19**
 - **LiveKit** for live room audio
-- **RecordRTC** for browser-local recording
+- **MediaRecorder** (native) for browser-local recording
 - **PostgreSQL** with **Prisma**
 - **S3-compatible storage**: AWS S3 in production or MinIO locally
 - **Tailwind CSS**
@@ -116,6 +133,8 @@ npm run dev:local
 ```
 
 `dev:local` starts Docker services with the local MinIO profile, creates the bucket, pushes the Prisma schema, and starts Next.js on port `3001`. It always overrides storage settings to use local MinIO, even if `.env.local` contains cloud-backed S3 values.
+
+Local development and CI build MinIO and its bucket setup client from pinned upstream source in `docker/minio/Dockerfile`. The first build takes a few minutes; Docker caches it for subsequent runs.
 
 Open [http://localhost:3001](http://localhost:3001), sign in with `HOST_PASSWORD`, then create a session.
 
@@ -181,6 +200,60 @@ Bucket CORS setup for real S3 lives in [infra/README.md](infra/README.md).
 
 Finalize is idempotent. If uploads are still pending, it returns `409` with the pending tracks and the studio keeps polling. During finalize, the server also attempts best-effort recovery for stuck tracks by checking for final `recording.webm` objects or stitching uploaded chunks.
 
+### Upload diagnostics
+
+Use **More options → Download diagnostics** in the studio, or **Download
+diagnostics** on the finished session page, to export upload history for that
+session from the current browser. Guests can export their own browser's history
+from the studio. The JSON contains diagnostic events, not audio. It does not
+fetch other participants' browser histories or recover a recording.
+
+History is stored separately from the audio backup and remains available after
+a successful upload clears that backup. The browser retains up to 300 events
+from the last seven days; clearing site data or browser storage eviction can
+remove them sooner. When persistent storage is unavailable, only the current
+page's in-memory history is available. Export an incident promptly from the
+browser that experienced it.
+
+For server correlation, open the Vercel project's **Logs**, select the relevant
+environment and time window, search for **`[UPLOAD]`**, then narrow by
+`sessionId`, `trackId`, or `attemptId` from the exported JSON. Log records with
+`source: "server"` describe server observations; `source: "browser"` records
+contain reports received from a browser. The event's `at` is its original
+timestamp, while `receivedAt` is the server receipt timestamp, both in UTC epoch
+milliseconds. Browser clocks can differ and offline reports can arrive late;
+correlate by IDs before comparing timestamps. Availability of Vercel logs depends
+on the project's log retention settings.
+
+Reporting is best effort and uses authenticated, bounded requests. A missing
+server log does not prove an operation never happened: offline events and early
+presign failures may exist only locally. Undelivered events are retried when the
+browser comes online or another upload event is recorded, without an automatic
+retry loop. Diagnostic history and log payloads exclude audio, credentials,
+recording tokens, signed URLs, participant names, and raw error messages.
+A generic `network` failure identifies the failed stage;
+it cannot identify which network intermediary reset the connection.
+
+Read outcomes separately: a successful PUT (for example, HTTP `200`), an
+accepted create-only PUT returning `412` (`already_exists`), and an HTTP `200`
+from `/api/upload/complete` describe different observations. For completion,
+inspect `trackStatus` and server materialization events as well. None of these
+alone verifies the stored bytes or proves recording completeness. Diagnostics
+improve incident evidence; they do not fix connection resets or change audio
+recovery guarantees.
+
+To check the flow manually in a local test session:
+
+1. Record a short clip, block the S3/MinIO host in browser developer tools, then
+   stop recording. Keep the app server reachable so the stop can complete.
+2. Disconnect the browser's network, export diagnostics while offline, and
+   confirm the failed upload stage remains in the JSON. Use the separate local
+   audio backup controls for audio recovery.
+3. Reconnect, remove the storage-host block, and retry the local upload. Confirm
+   later diagnostic delivery in
+   `[UPLOAD]` logs, then export again and check that the original failure and
+   retry history remain even after the audio backup panel disappears.
+
 ## Auth Model
 
 Cozytrack is intentionally locked down:
@@ -199,6 +272,36 @@ Downstream processors can discover and download ready sessions through `/api/ing
 ```http
 X-API-Key: <COZYTRACK_API_KEY>
 ```
+
+`GET /api/ingest/sessions/:id` returns the session with its track rows. Each
+track also carries `segmentCount` and `segments`, one entry per recorder run
+(a reconnect starts a new segment), in order:
+
+| Field | Source | Meaning |
+| --- | --- | --- |
+| `id`, `segmentIndex`, `status` | server | Segment identity and state. |
+| `startedAt` | server | When the segment row was created (its first presign). Close to, but not, the instant capture began. |
+| `completedAt` | server | When the segment completed. |
+| `durationMs` | browser | Wall-clock duration reported at completion. |
+| `recoveredFromChunks` | server | `true` when server-side recovery rebuilt the segment's audio from uploaded chunk parts. Such a segment may have gaps and carries no measured duration or drift figures. |
+| `captureWallDurationMs` | browser | `performance.now()` time from recorder start to stop request. |
+| `encodedMediaDurationMs` | server | Media duration measured from the stored file: last packet pts + duration, minus first packet pts. |
+| `driftPpm` | browser | Drift of the encoded media timeline against `performance.now()`, in parts per million. Negative means the recording runs short of real time. |
+| `driftStdErrPpm` | browser | Uncertainty of `driftPpm`: the fit's standard error combined with its full disagreement with `driftEndpointPpm`. Large on short takes. `null` when there is no `driftEndpointPpm` to check the fit against; treat that as not confident. |
+| `driftSampleCount`, `driftSpanMs` | browser | Recorder chunks used in the drift fit, and the capture time they span. |
+| `driftEndpointPpm` | browser | Independent cross-check: total media captured against total capture time, in ppm. Coarse on short takes, but unaffected by late chunk delivery, which can masquerade as drift in the fit. |
+| `recorderUserAgent` | browser | User agent of the recording browser. |
+| `encoderFamily` | server | `chrome`, `webkit`, `firefox` or `ffmpeg`, from the file's muxer tag, else the user agent. |
+
+Cozytrack only measures; it never resamples or edits source media. To correct
+a drifting track downstream, stretch it by `1 / (1 + driftPpm / 1e6)`, and
+only when `driftPpm` is large against `driftStdErrPpm`. For a further check
+that does not rely on the browser's drift figures at all, compare
+`encodedMediaDurationMs` with `captureWallDurationMs`. Any field can be
+`null`: older recordings, segments completed by server-side recovery, and
+takes shorter than three recorder chunks have no drift figure. Browser-sourced
+values are client reports, validated for shape and range but not otherwise
+trusted.
 
 After a session has been processed, raw recording files can be purged:
 
@@ -273,6 +376,12 @@ npm run test:browser
 
 `npm run test:browser` starts local Docker services, provisions MinIO, pushes the Prisma schema, starts Next.js on port `3101`, signs in as the host with test-only credentials, records with Chromium's fake microphone, and verifies a complete track row plus a non-empty `recording.webm` object in MinIO.
 
+```bash
+npm run test:recorder-browser
+```
+
+`npm run test:recorder-browser` needs no services. It drives `src/lib/recorder.ts` in Chromium and WebKit against a synthetic tone, stops at several points inside the 5 s timeslice, and checks that the decoded duration of the final file is within 200 ms of the measured capture time. Install the browsers once with `npx playwright install chromium webkit`.
+
 ## Project Map
 
 ```text
@@ -291,7 +400,7 @@ src/app/
 
 src/lib/
   auth.ts                   Host, guest, invite, and upload JWT helpers
-  recorder.ts               RecordRTC wrapper
+  recorder.ts               MediaRecorder wrapper
   recording-backup*.ts      Browser backup and retry upload support
   recovery.ts               Server-side stuck-track recovery
   s3.ts                     S3/MinIO client and object-key helpers

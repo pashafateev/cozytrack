@@ -121,6 +121,41 @@ describe("upload client auth", () => {
     );
   });
 
+  it("sends capture stats with the completion when the recorder measured them", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ status: "complete" }));
+    const captureStats = {
+      captureWallDurationMs: 60_000,
+      driftPpm: -520,
+      driftStdErrPpm: 4,
+      driftSampleCount: 12,
+      driftSpanMs: 55_000,
+      driftEndpointPpm: -515,
+      recorderUserAgent: "TestAgent/1.0",
+    };
+
+    await completeUpload(
+      "session-1", "track-1", 60_010, "recording-token", "segment-1", undefined, captureStats,
+    );
+
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body as string);
+    expect(body).toMatchObject({
+      sessionId: "session-1",
+      trackId: "track-1",
+      durationMs: 60_010,
+      segmentId: "segment-1",
+      captureStats,
+    });
+  });
+
+  it("omits capture stats from the completion when there are none", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ status: "complete" }));
+
+    await completeUpload("session-1", "track-1", 12345, "recording-token");
+
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body as string);
+    expect("captureStats" in body).toBe(false);
+  });
+
   it("sends create-only protection when the presigned URL requires it", async () => {
     fetchMock.mockResolvedValueOnce(new Response(null, { status: 200 }));
     const chunk = new Blob(["recording"], { type: "audio/webm" });

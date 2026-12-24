@@ -52,7 +52,15 @@ import {
   type RecordingSlotSpec,
 } from "@/lib/recording-lifecycle";
 import { retryLocalRecordingBackupUpload } from "@/lib/recording-backup-upload";
+import {
+  createUploadDiagnosticContext,
+  recordUploadDiagnostic,
+} from "@/lib/upload-diagnostics";
 import { getToken, LIVEKIT_URL } from "@/lib/livekit";
+import {
+  resolveLiveKitConnectionError,
+  type LiveKitConnectionErrorKind,
+} from "@/lib/livekit-connection-error";
 import {
   useTransport,
   isHostSender,
@@ -80,6 +88,7 @@ import { FinishRecordingButton } from "@/components/FinishRecordingButton";
 import { useUploadProgress } from "@/hooks/useUploadProgress";
 import { useNavigationGuard } from "@/hooks/useNavigationGuard";
 import { UploadProgressBar } from "@/components/UploadProgressBar";
+import { UploadDiagnosticsDownload } from "@/components/UploadDiagnosticsDownload";
 
 import { Aurora } from "@/components/ui/Aurora";
 import { Button } from "@/components/ui/Button";
@@ -1582,6 +1591,12 @@ function RoomContent({
           onBackupError: setBackupError,
           onBackupUnavailable: () =>
             showNotification("Local backup unavailable - remote upload only"),
+          onRecorderEnded: (spec, reason) =>
+            showNotification(
+              reason === "error"
+                ? `${spec.participantName}'s recorder failed - stop the take, then check for a local backup to recover`
+                : `${spec.participantName}'s recorder stopped unexpectedly - stop to save what was captured`,
+            ),
           onTiming: (event) => {
             if (!timingDebug) return;
             console.log(
@@ -1848,18 +1863,30 @@ function RoomContent({
     const current = recoveryBackupRef.current;
     if (!isRecoverableBackup(current)) return;
 
+    const diagnosticContext = createUploadDiagnosticContext({
+      sessionId: current.sessionId,
+      trackId: current.trackId,
+      segmentId: current.segmentId ?? current.trackId,
+      kind: "retry",
+      recordingToken: current.recordingToken,
+    });
     setBackupAction("retrying");
     setBackupError(null);
     try {
       const latest =
         (await browserRecordingBackupStore.getBackup(current.id)) ?? current;
-      const recovered = await retryLocalRecordingBackupUpload(latest);
+      diagnosticContext.recordingToken = latest.recordingToken;
+      const recovered = await retryLocalRecordingBackupUpload(latest, {
+        diagnosticContext,
+      });
       setRecoveryBackupSync(recovered);
       await browserRecordingBackupStore.clearBackup(recovered.id, "verified-upload");
+      recordUploadDiagnostic(diagnosticContext, { stage: "backup", outcome: "cleared" });
       setRecoveryBackupSync(null);
       setHasRecorded(true);
       showNotification("Local backup uploaded");
     } catch (error) {
+      recordUploadDiagnostic(diagnosticContext, { stage: "backup", outcome: "retained" });
       const message = backupErrorMessage(error);
       setBackupError(message);
       try {
@@ -2835,6 +2862,7 @@ function RoomContent({
                     backdropFilter: "blur(8px)",
                   }}
                 >
+                  <UploadDiagnosticsDownload sessionId={sessionId} />
                   <div className="flex items-center justify-between gap-3">
                     <span className="text-[12px] text-text-2">Preview quality</span>
                     <span
@@ -2955,6 +2983,7 @@ function RoomContent({
                   backdropFilter: "blur(8px)",
                 }}
               >
+                <UploadDiagnosticsDownload sessionId={sessionId} />
                 <button
                   type="button"
                   onClick={toggleMute}
@@ -3065,6 +3094,32 @@ export default function StudioPage() {
   const [mics, setMics] = useState<MediaDeviceInfo[]>([]);
   const [token, setToken] = useState("");
   const [connecting, setConnecting] = useState(false);
+  const [connectionError, setConnectionError] = useState<LiveKitConnectionErrorKind | null>(null);
+  const connectionErrorCheck = useRef<AbortController | null>(null);
+
+  useEffect(() => () => connectionErrorCheck.current?.abort(), []);
+
+  // LiveKit's connection effect depends on onError: keep its identity stable
+  // across error updates so displaying a failure does not trigger another join.
+  const handleConnectionError = useCallback((error: Error) => {
+    connectionErrorCheck.current?.abort();
+    const controller = new AbortController();
+    connectionErrorCheck.current = controller;
+    setConnectionError("connection-failed");
+    void resolveLiveKitConnectionError(error, {
+      serverUrl: LIVEKIT_URL,
+      token,
+      signal: controller.signal,
+    }).then((kind) => {
+      if (!controller.signal.aborted) setConnectionError(kind);
+    });
+  }, [token]);
+
+  const handleConnected = useCallback(() => {
+    connectionErrorCheck.current?.abort();
+    setConnectionError(null);
+  }, []);
+
   const [monitorEnabled, setMonitorEnabled] = useState(false);
   const [monitorVolume, setMonitorVolume] = useState(70);
   const [isMobile, setIsMobile] = useState(false);
@@ -3326,6 +3381,20 @@ export default function StudioPage() {
 
   return (
     <div className="animate-page-enter min-h-screen bg-bg flex flex-col">
+      {connectionError && (
+        <div role="alert" className="border-b border-rec/30 bg-bg px-4 py-3 text-sm text-text">
+          <p className="font-semibold text-rec">
+            {connectionError === "minutes-limit"
+              ? "Live audio unavailable: connection-minute limit reached"
+              : "Could not connect to live audio"}
+          </p>
+          <p className="mt-1 text-text-2">
+            {connectionError === "minutes-limit"
+              ? "This studio's LiveKit project has used all available connection minutes. Contact the project owner to restore capacity before trying again."
+              : "Check your connection and try joining again. If this continues, contact the project owner."}
+          </p>
+        </div>
+      )}
       <LiveKitRoom
         serverUrl={LIVEKIT_URL}
         token={token}
@@ -3338,6 +3407,8 @@ export default function StudioPage() {
           },
         }}
         connect={true}
+        onError={handleConnectionError}
+        onConnected={handleConnected}
         className="flex flex-col flex-1 min-h-0"
       >
         <RoomAudioRenderer />
