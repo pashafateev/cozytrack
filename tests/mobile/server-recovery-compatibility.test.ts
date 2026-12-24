@@ -80,7 +80,7 @@ beforeEach(() => {
 
 describe("mobile final-only recording compatibility gate", () => {
   it.each(["recording-token", "guest-cookie"])(
-    "documents that quiet no-chunk recovery prevents a later native final upload (%s)",
+    "accepts a later native final upload after quiet no-chunk recovery failed the track (%s)",
     async (auth) => {
       if (auth === "guest-cookie") {
         mock.principal = { kind: "guest", sessionId: "session", participantId: "guest" };
@@ -93,11 +93,9 @@ describe("mobile final-only recording compatibility gate", () => {
       expect(recovered.outcome).toBe("failed_no_chunks");
       expect(mock.track.status).toBe("failed");
       const late = await presign(finalRequest());
-      expect(late.status).toBe(409);
-      expect(await late.json()).toEqual({
-        error: "Recording upload is already complete or terminal and cannot be overwritten",
-      });
-      expect(mock.presign).toHaveBeenCalledOnce();
+      expect(late.status).toBe(200);
+      expect(await late.json()).toMatchObject({ trackId: "track", segmentId: "segment" });
+      expect(mock.presign).toHaveBeenCalledTimes(2);
     },
   );
 });

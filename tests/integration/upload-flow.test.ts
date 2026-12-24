@@ -461,6 +461,99 @@ describe("recording upload service integration", () => {
     ).resolves.toEqual(new Uint8Array(originalRecording));
   });
 
+  // A recorder that keeps its audio on the device until the stop (the phone app
+  // does this) has sent nothing yet when recovery looks for it.
+  async function failWithNothingUploaded(sessionId: string) {
+    const upload = await startUpload(sessionId);
+    // Older than finalize's 30 s quiet window, like any take longer than that.
+    await modules.db.trackSegment.update({
+      where: { id: upload.trackId },
+      data: { createdAt: new Date(Date.now() - 60_000) },
+    });
+    const finalized = await modules.finalizeSession(
+      postJson(`/api/sessions/${sessionId}/finalize`, {}),
+      { params: Promise.resolve({ id: sessionId }) },
+    );
+    expect(finalized.status).toBe(200);
+    await expect(
+      modules.db.track.findUnique({ where: { id: upload.trackId } }),
+    ).resolves.toMatchObject({ status: "failed" });
+    return upload;
+  }
+
+  async function presignFinal(
+    sessionId: string,
+    trackId: string,
+    recordingToken: string,
+  ) {
+    return await modules.presignUpload(
+      postJson(
+        "/api/upload/presign",
+        { sessionId, trackId, partNumber: 9999 },
+        { "x-cozytrack-recording-token": recordingToken },
+      ),
+    );
+  }
+
+  it("accepts the full recording after finalize gave up on a track with no uploaded audio", async () => {
+    const sessionId = await createSession("Late full recording");
+    const { recordingToken, trackId } = await failWithNothingUploaded(sessionId);
+
+    const late = await presignFinal(sessionId, trackId, recordingToken);
+    expect(late.status).toBe(200);
+    const recording = await makeTinyWebm(550);
+    await putPresignedBytes(((await late.json()) as { url: string }).url, recording);
+    const complete = await modules.completeUpload(
+      postJson(
+        "/api/upload/complete",
+        { sessionId, trackId, durationMs: 120 },
+        { "x-cozytrack-recording-token": recordingToken },
+      ),
+    );
+
+    expect(complete.status).toBe(200);
+    await expect(
+      modules.db.track.findUnique({ where: { id: trackId } }),
+    ).resolves.toMatchObject({
+      status: "complete",
+      durationMs: 120,
+      partial: false,
+    });
+    await expect(
+      modules.s3.getObjectBytes(modules.s3.trackRecordingKey(sessionId, trackId)),
+    ).resolves.toEqual(new Uint8Array(recording));
+
+    // Once accepted it is protected like any other completed recording.
+    const overwrite = await presignFinal(sessionId, trackId, recordingToken);
+    expect(overwrite.status).toBe(409);
+  });
+
+  it("refuses a late recording once the session's files were purged", async () => {
+    const sessionId = await createSession("Purged late recording");
+    const { recordingToken, trackId } = await failWithNothingUploaded(sessionId);
+    await modules.db.track.update({
+      where: { id: trackId },
+      data: { s3PurgedAt: new Date() },
+    });
+
+    const late = await presignFinal(sessionId, trackId, recordingToken);
+
+    expect(late.status).toBe(409);
+  });
+
+  it("refuses a final upload for a failed track whose segment already completed", async () => {
+    const sessionId = await createSession("Completed segment, failed track");
+    const { recordingToken, trackId } = await failWithNothingUploaded(sessionId);
+    await modules.db.trackSegment.update({
+      where: { id: trackId },
+      data: { status: "complete", completedAt: new Date() },
+    });
+
+    const late = await presignFinal(sessionId, trackId, recordingToken);
+
+    expect(late.status).toBe(409);
+  });
+
   it("rejects a delayed initial presign after targeted recovery stops its take", async () => {
     const sessionId = await createSession("Stopped take presign guard");
     const headers = await hostHeaders();

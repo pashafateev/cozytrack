@@ -10,7 +10,16 @@ and device behavior are not established. A server-contract incompatibility is
 also demonstrated below. No server route, auth policy, or database schema was
 changed to conceal it.
 
-## Proven compatibility blocker: phone-only audio and terminal server recovery
+## Resolved blocker: phone-only audio and terminal server recovery
+
+**Update 2026-12-24:** reproduced on the A15 (phone offline mid-take, host stops,
+the track is failed about 6 s later, and every upload attempt gets 409), then
+fixed in the presign route. A final upload is now accepted for a track recovery
+marked failed, provided its segment never completed and the session's files were
+not purged. The final object stays create-only. A completed track, including one
+rebuilt from chunks, is still protected. The compatibility test now asserts that
+the late upload is accepted, and `tests/integration/upload-flow.test.ts` covers
+it against real Postgres and S3-compatible storage. The original finding follows.
 
 The native prototype retains PCM on the phone and produces/uploads a final WebM
 on stop. It does not yet send the browser recorder's periodic S3 chunk backups.
