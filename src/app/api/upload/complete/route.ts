@@ -474,10 +474,14 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     }
 
     let track;
-    if (fullRecordingReceived && existingTrack.status === "complete") {
-      // The track stays complete and downloadable with its rebuilt audio until
-      // the new file replaces it. Materialize it the way recovery did: a newer
-      // segment that never delivered any audio must not hold it back.
+    if (
+      fullRecordingReceived &&
+      (existingTrack.status === "complete" || existingTrack.status === "failed")
+    ) {
+      // A complete track stays downloadable with its rebuilt audio until the
+      // new file replaces it. Materialize it the way recovery did: a newer
+      // segment that never delivered any audio must not hold it back. (One
+      // still recording would have moved the track out of either status.)
       const materialized = await materializeTrack(trackId, {
         partial: recoveredPartial,
         allowIncompleteLatest: true,
