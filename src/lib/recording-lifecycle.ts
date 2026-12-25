@@ -118,6 +118,7 @@ export interface RecordingBackupStoreLike {
   markBackupAvailable(
     id: string,
     durationMs?: number,
+    recordingBytes?: number,
   ): Promise<RecordingBackupManifest>;
   markBackupFailed(id: string, error: unknown): Promise<RecordingBackupManifest>;
   clearBackup(id: string, reason: RecordingBackupClearReason): Promise<void>;
@@ -773,6 +774,7 @@ export class RecordingLifecycleController {
         const backup = await this.deps.backupStore.markBackupAvailable(
           slot.backupId,
           durationMs,
+          blob.size,
         );
         this.surfaceManifest(slot.key, backup ?? null);
       } catch (backupErr) {

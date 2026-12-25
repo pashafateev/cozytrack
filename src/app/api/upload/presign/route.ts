@@ -2,9 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { withSessionLock } from "@/lib/session-lock";
+import { mayReplaceRebuiltFile } from "@/lib/late-full-recording";
 import { UploadRouteDiagnostics } from "@/lib/upload-diagnostics-server";
 import {
   trackRecordingKey,
+  trackSegmentFullRecordingKey,
   trackSegmentPartKey,
   trackSegmentPrefix,
   trackSegmentRecordingKey,
@@ -150,6 +152,15 @@ async function ensureLogicalTrackAndSegment(input: {
     if (existingTrack) {
       if (existingTrack.sessionId !== sessionId) {
         throw new Error("TRACK_SESSION_MISMATCH");
+      }
+      // Starting returns an upload token for the track, so a guest must not
+      // be able to start on one that somebody else recorded.
+      if (
+        principal.kind === "guest" &&
+        existingTrack.participantId &&
+        existingTrack.participantId !== participantId
+      ) {
+        throw new Error("TRACK_OWNER_MISMATCH");
       }
       track = existingTrack;
     }
@@ -311,6 +322,7 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     let recordingToken: string | undefined;
     let logicalTrackId = trackId;
     let segmentId = cleanNonEmptyString(body?.segmentId) ?? trackId;
+    let replacesRebuiltFile = false;
     if (isRecordingStart) {
       // Starting a recording still requires normal host/guest auth. The
       // returned recording token is scoped to this session+track so later
@@ -424,6 +436,7 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         if (
           error instanceof Error &&
           (error.message === "TRACK_SESSION_MISMATCH" ||
+            error.message === "TRACK_OWNER_MISMATCH" ||
             error.message === "SEGMENT_TRACK_MISMATCH" ||
             error.message === "TAKE_SESSION_MISMATCH")
         ) {
@@ -475,7 +488,13 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       // any writable URL is issued.
       const existingTrack = await db.track.findUnique({
         where: { id: trackId },
-        select: { sessionId: true, status: true },
+        select: {
+          id: true,
+          sessionId: true,
+          status: true,
+          s3PurgedAt: true,
+          participantId: true,
+        },
       });
       if (!existingTrack) {
         return NextResponse.json({ error: "Track not found" }, { status: 404 });
@@ -486,7 +505,7 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       diagnostics.trackStatus = existingTrack.status;
       const existingSegment = await db.trackSegment.findUnique({
         where: { id: segmentId },
-        select: { trackId: true, status: true },
+        select: { trackId: true, status: true, recoveredFromChunks: true },
       });
       if (!existingSegment) {
         return NextResponse.json(
@@ -497,9 +516,31 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       if (existingSegment.trackId !== trackId) {
         return NextResponse.json({ error: "forbidden" }, { status: 403 });
       }
+      // The stored file was rebuilt from chunk parts and may stop short, so
+      // the recorder's own full recording is still wanted. It goes to its own
+      // create-only key; /complete then switches the track over to it. Once
+      // that has happened the marker is gone and this no longer applies.
+      replacesRebuiltFile =
+        partNumber === 9999 &&
+        existingSegment.recoveredFromChunks &&
+        existingSegment.status !== "failed" &&
+        !existingTrack.s3PurgedAt;
       if (
-        !UPLOADABLE_STATUSES.has(existingTrack.status) ||
-        !UPLOADABLE_STATUSES.has(existingSegment.status)
+        replacesRebuiltFile &&
+        !(await mayReplaceRebuiltFile(
+          principal,
+          requestRecordingToken,
+          sessionId,
+          existingTrack,
+          segmentId,
+        ))
+      ) {
+        return NextResponse.json({ error: "forbidden" }, { status: 403 });
+      }
+      if (
+        !replacesRebuiltFile &&
+        (!UPLOADABLE_STATUSES.has(existingTrack.status) ||
+          !UPLOADABLE_STATUSES.has(existingSegment.status))
       ) {
         return NextResponse.json(
           {
@@ -511,8 +552,9 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       }
     }
 
-    const key =
-      partNumber === 9999
+    const key = replacesRebuiltFile
+      ? trackSegmentFullRecordingKey(sessionId, logicalTrackId, segmentId)
+      : partNumber === 9999
         ? trackSegmentRecordingKey(sessionId, logicalTrackId, segmentId)
         : trackSegmentPartKey(sessionId, logicalTrackId, segmentId, partNumber);
     const url = await getPresignedPutUrl(key, {

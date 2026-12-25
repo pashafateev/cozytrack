@@ -31,12 +31,29 @@ export async function listSessions(req: NextRequest): Promise<NextResponse> {
   return NextResponse.json(sessions);
 }
 
+/**
+ * Whether any of a track's audio was rebuilt by the server from uploaded
+ * chunk parts and the recorder's full recording has not replaced it. Such
+ * audio may stop early: the server knows which parts arrived, not how many
+ * there were. `partial` is the stronger statement that audio is missing.
+ */
+function isRebuiltFromChunks(
+  segments: Array<{ status: string; recoveredFromChunks: boolean }> | undefined,
+): boolean {
+  return (segments ?? []).some(
+    (segment) => segment.status === "complete" && segment.recoveredFromChunks,
+  );
+}
+
 export async function getSession(id: string): Promise<NextResponse> {
   const session = await db.session.findUnique({
     where: { id },
     include: {
       tracks: {
         orderBy: { createdAt: "asc" },
+        include: {
+          segments: { select: { status: true, recoveredFromChunks: true } },
+        },
       },
     },
   });
@@ -48,7 +65,14 @@ export async function getSession(id: string): Promise<NextResponse> {
     );
   }
 
-  return NextResponse.json(session);
+  return NextResponse.json({
+    ...session,
+    // Segment rows stay internal; browsers only need the one flag.
+    tracks: session.tracks.map(({ segments, ...track }) => ({
+      ...track,
+      rebuiltFromChunks: isRebuiltFromChunks(segments),
+    })),
+  });
 }
 
 // Segment fields exposed to downstream processors. s3Prefix stays internal.
@@ -108,6 +132,7 @@ export async function getIngestSession(id: string): Promise<NextResponse> {
     tracks: session.tracks.map((track) => ({
       ...track,
       segmentCount: track.segments.length,
+      rebuiltFromChunks: isRebuiltFromChunks(track.segments),
     })),
   });
 }

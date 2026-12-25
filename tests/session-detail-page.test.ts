@@ -250,3 +250,60 @@ describe("saved session bulk download", () => {
     expect(signal?.aborted).toBe(true);
   });
 });
+
+describe("saved session track completeness", () => {
+  function sessionWithTrack(overrides: Record<string, unknown>) {
+    return {
+      ...savedSession,
+      tracks: [{ ...savedSession.tracks[0], ...overrides }],
+    };
+  }
+
+  it("says a track rebuilt from pieces may be incomplete", async () => {
+    fetchMock.mockResolvedValue(response(sessionWithTrack({ rebuiltFromChunks: true })));
+    render(React.createElement(SessionDetailPage));
+
+    expect(await screen.findByText("may be incomplete")).toBeTruthy();
+    expect(screen.getByText(/reopen the studio in the same browser/i)).toBeTruthy();
+    expect(screen.queryByText("complete")).toBeNull();
+  });
+
+  it("says when a full recording arrived after the session was finished", async () => {
+    fetchMock.mockResolvedValue(
+      response(
+        sessionWithTrack({
+          rebuiltFromChunks: false,
+          replacedAfterFinalizeAt: "2026-10-24T11:30:00.000Z",
+        }),
+      ),
+    );
+    render(React.createElement(SessionDetailPage));
+
+    expect(await screen.findByText("complete")).toBeTruthy();
+    expect(screen.getByText(/full recording arrived .* import it again/i)).toBeTruthy();
+  });
+
+  it("adds no note to an ordinary finished track", async () => {
+    render(React.createElement(SessionDetailPage));
+
+    expect(await screen.findByText("complete")).toBeTruthy();
+    expect(screen.queryByText("may be incomplete")).toBeNull();
+    expect(screen.queryByText(/import it again/i)).toBeNull();
+  });
+
+  it("adds no missing-audio note to an ordinary finished track", async () => {
+    render(React.createElement(SessionDetailPage));
+
+    expect(await screen.findByText("complete")).toBeTruthy();
+    expect(screen.queryByText(/never reached the server|may be missing/i)).toBeNull();
+  });
+
+  it("says audio is missing from a partial track that was not rebuilt", async () => {
+    fetchMock.mockResolvedValue(response(sessionWithTrack({ partial: true })));
+    render(React.createElement(SessionDetailPage));
+
+    expect(await screen.findByText("may be incomplete")).toBeTruthy();
+    expect(screen.getByText(/never reached the server/i)).toBeTruthy();
+    expect(screen.queryByText(/press Retry upload/i)).toBeNull();
+  });
+});
