@@ -4,16 +4,72 @@
 
 import type { Prisma } from "@prisma/client";
 import { SOURCE_BOUND_FIGURES_CLEARED } from "@/lib/capture-stats";
+import {
+  type Principal,
+  principalParticipantId,
+  verifyRecordingUploadToken,
+} from "@/lib/auth";
 import { db } from "@/lib/db";
 import {
+  deleteTrackSegmentFullRecording,
   getObjectBytes,
   putObjectBytes,
+  trackSegmentFullRecordingState,
   trackSegmentRecordingExists,
   trackSegmentRecordingKey,
   trackSegmentSourceRecordingExists,
   trackSegmentSourceRecordingKey,
 } from "@/lib/s3";
 import { withSessionLock } from "@/lib/session-lock";
+
+/**
+ * Being in the session is enough to upload into a track that is still open,
+ * but not to replace the audio of a finished one: a guest must own the track,
+ * or hold the token issued for this recording (their participant id changes if
+ * they rejoin with a new cookie). `principal` is null when the caller already
+ * authenticated with that token.
+ */
+export async function mayReplaceRebuiltFile(
+  principal: Principal | null,
+  recordingToken: string | undefined,
+  sessionId: string,
+  track: { id: string; participantId: string | null },
+  segmentId: string,
+): Promise<boolean> {
+  if (principal?.kind !== "guest") return true;
+  if (track.participantId === principalParticipantId(principal)) return true;
+  return (
+    (await verifyRecordingUploadToken(
+      recordingToken,
+      sessionId,
+      track.id,
+      segmentId,
+    )) !== null
+  );
+}
+
+/**
+ * Whether there is a full recording to use. An empty one is removed, since its
+ * create-only key would otherwise refuse every later upload. The lock and the
+ * second look keep two requests from removing a good upload that followed.
+ */
+export async function hasFullRecording(
+  sessionId: string,
+  trackId: string,
+  segmentId: string,
+): Promise<boolean> {
+  const state = () =>
+    trackSegmentFullRecordingState(sessionId, trackId, segmentId);
+  const first = await state();
+  if (first !== "empty") return first === "stored";
+  return await withSessionLock(sessionId, async () => {
+    const current = await state();
+    if (current === "empty") {
+      await deleteTrackSegmentFullRecording(sessionId, trackId, segmentId);
+    }
+    return current === "stored";
+  });
+}
 
 /**
  * Makes the full recording the segment's audio from the next materialization

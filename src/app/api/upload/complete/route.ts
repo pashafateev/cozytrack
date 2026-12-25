@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import {
   deleteTrackSegmentChunks,
-  trackSegmentFullRecordingExists,
   trackSegmentFullRecordingKey,
 } from "@/lib/s3";
 import { resolvePrincipal, verifyRecordingUploadToken } from "@/lib/auth";
@@ -16,6 +15,8 @@ import {
 } from "@/lib/recording-media";
 import {
   finishFullRecording,
+  hasFullRecording,
+  mayReplaceRebuiltFile,
   receiveFullRecording,
 } from "@/lib/late-full-recording";
 
@@ -330,10 +331,21 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       // whose upload was refused because the rebuilt file was in the way
       // (412) also gets here; confirming that would let it delete the only
       // full copy.
+      if (
+        !(await mayReplaceRebuiltFile(
+          principal,
+          req.headers.get("x-cozytrack-recording-token") ?? undefined,
+          sessionId,
+          existingTrack,
+          segmentId,
+        ))
+      ) {
+        return NextResponse.json({ error: "forbidden" }, { status: 403 });
+      }
       await fillFigures(segmentId, durationMs, captureStats, {});
       if (
         existingTrack.s3PurgedAt ||
-        !(await trackSegmentFullRecordingExists(sessionId, trackId, segmentId))
+        !(await hasFullRecording(sessionId, trackId, segmentId))
       ) {
         return NextResponse.json(
           {

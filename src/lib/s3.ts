@@ -225,19 +225,25 @@ export async function listTrackSegmentChunkParts(
 }
 
 async function objectExists(key: string): Promise<boolean> {
+  return (await headObject(key)) !== null;
+}
+
+async function headObject(key: string): Promise<{ size?: number } | null> {
   try {
-    await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
-    return true;
+    const head = await s3.send(
+      new HeadObjectCommand({ Bucket: bucket, Key: key }),
+    );
+    return { size: head?.ContentLength };
   } catch (error) {
     if (error instanceof NotFound || error instanceof NoSuchKey) {
-      return false;
+      return null;
     }
     // Some S3 implementations surface 404 as a generic error with the right
     // status code instead of NotFound. Don't swallow other failures.
     const status = (error as { $metadata?: { httpStatusCode?: number } })
       ?.$metadata?.httpStatusCode;
     if (status === 404) {
-      return false;
+      return null;
     }
     throw error;
   }
@@ -268,14 +274,26 @@ export async function trackSegmentSourceRecordingExists(
   );
 }
 
-export async function trackSegmentFullRecordingExists(
+export async function trackSegmentFullRecordingState(
   sessionId: string,
   trackId: string,
   segmentId: string
-): Promise<boolean> {
-  return objectExists(
+): Promise<"missing" | "empty" | "stored"> {
+  const head = await headObject(
     trackSegmentFullRecordingKey(sessionId, trackId, segmentId)
   );
+  if (!head) return "missing";
+  return head.size === 0 ? "empty" : "stored";
+}
+
+export async function deleteTrackSegmentFullRecording(
+  sessionId: string,
+  trackId: string,
+  segmentId: string
+): Promise<void> {
+  await deleteObjects([
+    trackSegmentFullRecordingKey(sessionId, trackId, segmentId),
+  ]);
 }
 
 export async function getObjectBytes(key: string): Promise<Uint8Array> {

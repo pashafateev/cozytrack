@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { withSessionLock } from "@/lib/session-lock";
+import { mayReplaceRebuiltFile } from "@/lib/late-full-recording";
 import { UploadRouteDiagnostics } from "@/lib/upload-diagnostics-server";
 import {
   trackRecordingKey,
@@ -151,6 +152,15 @@ async function ensureLogicalTrackAndSegment(input: {
     if (existingTrack) {
       if (existingTrack.sessionId !== sessionId) {
         throw new Error("TRACK_SESSION_MISMATCH");
+      }
+      // Starting returns an upload token for the track, so a guest must not
+      // be able to start on one that somebody else recorded.
+      if (
+        principal.kind === "guest" &&
+        existingTrack.participantId &&
+        existingTrack.participantId !== participantId
+      ) {
+        throw new Error("TRACK_OWNER_MISMATCH");
       }
       track = existingTrack;
     }
@@ -426,6 +436,7 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         if (
           error instanceof Error &&
           (error.message === "TRACK_SESSION_MISMATCH" ||
+            error.message === "TRACK_OWNER_MISMATCH" ||
             error.message === "SEGMENT_TRACK_MISMATCH" ||
             error.message === "TAKE_SESSION_MISMATCH")
         ) {
@@ -477,7 +488,13 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       // any writable URL is issued.
       const existingTrack = await db.track.findUnique({
         where: { id: trackId },
-        select: { sessionId: true, status: true, s3PurgedAt: true },
+        select: {
+          id: true,
+          sessionId: true,
+          status: true,
+          s3PurgedAt: true,
+          participantId: true,
+        },
       });
       if (!existingTrack) {
         return NextResponse.json({ error: "Track not found" }, { status: 404 });
@@ -508,6 +525,18 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         existingSegment.recoveredFromChunks &&
         existingSegment.status !== "failed" &&
         !existingTrack.s3PurgedAt;
+      if (
+        replacesRebuiltFile &&
+        !(await mayReplaceRebuiltFile(
+          principal,
+          requestRecordingToken,
+          sessionId,
+          existingTrack,
+          segmentId,
+        ))
+      ) {
+        return NextResponse.json({ error: "forbidden" }, { status: 403 });
+      }
       if (
         !replacesRebuiltFile &&
         (!UPLOADABLE_STATUSES.has(existingTrack.status) ||
