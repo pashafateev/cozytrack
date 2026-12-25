@@ -92,6 +92,40 @@ describe("Android audio session", () => {
   });
 });
 
+describe("keeping the room alive while the phone is locked", () => {
+  const keepAlive = { start: vi.fn(async () => {}), stop: vi.fn(async () => {}) };
+
+  it("holds the room before the mic opens, and releases it after the mic stops", async () => {
+    const transport = new LiveKitConversation({ ...options, keepAlive });
+    await transport.connect(endpoint);
+    expect(keepAlive.start).toHaveBeenCalledOnce();
+    expect(keepAlive.start.mock.invocationCallOrder[0])
+      .toBeLessThan(mock.getUserMedia.mock.invocationCallOrder[0]);
+    expect(keepAlive.stop).not.toHaveBeenCalled();
+
+    await transport.disconnect();
+    expect(keepAlive.stop).toHaveBeenCalledOnce();
+    expect(keepAlive.stop.mock.invocationCallOrder[0])
+      .toBeGreaterThan(mock.source.stop.mock.invocationCallOrder[0]);
+  });
+
+  it("releases the room even when leaving fails", async () => {
+    const transport = new LiveKitConversation({ ...options, keepAlive });
+    await transport.connect(endpoint);
+    mock.disconnect.mockRejectedValueOnce(new Error("network lost"));
+    await expect(transport.disconnect()).rejects.toThrow("network lost");
+    expect(keepAlive.stop).toHaveBeenCalledOnce();
+  });
+
+  it("still joins, and says so, when Android refuses to hold the room", async () => {
+    const refused = new Error("not allowed");
+    keepAlive.start.mockRejectedValueOnce(refused);
+    await new LiveKitConversation({ ...options, keepAlive }).connect(endpoint);
+    expect(options.onError).toHaveBeenCalledWith(refused);
+    expect(mock.publishTrack).toHaveBeenCalledOnce();
+  });
+});
+
 describe("native conversation ownership", () => {
   it("borrows the same user-provided microphone and never asks Room to stop it", async () => {
     const transport = new LiveKitConversation(options);

@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class SharedMicRecorder(
     private val files: RecordingFiles,
+    private val isRoomHeld: () -> Boolean,
     private val onError: (String, String) -> Unit
 ) {
     private val encoder = OpusWebmEncoder()
@@ -33,7 +34,7 @@ class SharedMicRecorder(
 
     @Synchronized
     fun start(id: String) {
-        check(foreground) { "This pilot records only while its screen is in the foreground" }
+        check(foreground || isRoomHeld()) { "This pilot records only while its screen is in the foreground" }
         check(active == null) { "A local recorder already owns the microphone samples" }
         encoder.requireEncoder()
         val directory = files.directory(id)
@@ -48,19 +49,25 @@ class SharedMicRecorder(
         try {
             capture.start()
             active = capture
-            if (!foreground) capture.interrupt("App left the foreground before capture was ready")
+            if (!foreground && interruptsInBackground()) capture.interrupt("App left the foreground before capture was ready")
         } catch (error: Throwable) {
             capture.close()
             throw error
         }
     }
 
+    /** Without a held room, Android feeds a background app silence instead of its microphone. */
+    fun interruptsInBackground() = !isRoomHeld()
+
     fun setForeground(value: Boolean) {
         foreground = value
-        if (!value) {
+        if (!value && interruptsInBackground()) {
             active?.interrupt("App left the foreground; local audio is retained and may be incomplete")
         }
     }
+
+    /** The room hold ended; on screen the recorder can carry on without it. */
+    fun roomReleased() = setForeground(foreground)
 
     fun interrupt(message: String) {
         active?.interrupt(message)

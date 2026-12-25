@@ -25,6 +25,10 @@ declare class RecordingModule extends NativeModule<{
   listManifests(): Promise<string[]>;
   putManifest(id: string, json: string): Promise<void>;
   removeRecording(id: string): Promise<void>;
+  holdRoom(): Promise<void>;
+  releaseRoom(): Promise<void>;
+  moveToBackground(): Promise<boolean>;
+  isRoomHeld(): boolean;
   startRecording(id: string): Promise<void>;
   interruptRecording(message: string): Promise<void>;
   stopRecording(): Promise<StoppedRecording>;

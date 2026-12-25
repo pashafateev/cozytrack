@@ -149,11 +149,15 @@ not extend upload authorization indefinitely.
 - A recording's upload token lasts 12 hours. After that, a retry uses the guest's
   current sign-in for the same session. If that has expired too, join again with
   a fresh invite before retrying.
-- On backgrounding, the native module stops accepting PCM and drains it even if
-  JavaScript is suspended. Retained audio is marked interrupted, not automatically
-  uploaded as a complete take. Resuming reconciles current host state and can
-  begin a new segment. No foreground service or background/lock continuity is
-  promised.
+- While the guest is in a room, a microphone foreground service and its "Connected
+  to the studio" notification keep recording and the connection going with the
+  phone locked or another app open. Verified on one Galaxy A15 only, in takes
+  under a minute. Android skips the notification if the guest refuses it.
+- If Android refuses that service, the app says so and backgrounding interrupts
+  capture as before: audio is retained and marked interrupted, not uploaded as a
+  complete take, and resuming can begin a new segment.
+- Back hides the app and keeps recording. Swiping the app away leaves the room,
+  turns the microphone off, and retains the audio as interrupted.
 - Capture is limited to observed 48 kHz mono PCM16 for this spike. A route that
   changes format fails closed and leaves recovery evidence.
 - SDK source ownership guards do not prove the underlying Android audio device

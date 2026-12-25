@@ -1,6 +1,11 @@
 package expo.modules.cozytrack
 
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.ReactContext
+import com.facebook.react.jstasks.HeadlessJsTaskConfig
+import com.facebook.react.jstasks.HeadlessJsTaskContext
 import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.File
 import java.util.UUID
@@ -8,18 +13,39 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class CozytrackRecordingModule : Module() {
     private val networkQueue = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val files by lazy { RecordingFiles(requireNotNull(appContext.reactContext)) }
     private val recorder by lazy {
-        SharedMicRecorder(files) { id, message ->
+        SharedMicRecorder(files, { RoomService.isHolding }) { id, message ->
             runCatching { sendEvent("onRecordingError", mapOf("id" to id, "message" to message)) }
         }
     }
     private val http by lazy { GuestHttp(requireNotNull(appContext.reactContext), files) }
     private val connectionFile by lazy {
         File(requireNotNull(appContext.reactContext).noBackupFilesDir, "cozytrack-connection.json")
+    }
+
+    private var roomTask: Int? = null
+
+    /**
+     * React Native pauses JavaScript timers in the background unless a headless
+     * task is active. RoomFrames supplies the clock they then run on.
+     */
+    private fun keepTimersRunning() {
+        if (roomTask != null) return
+        val context = appContext.reactContext as? ReactContext ?: return
+        roomTask = HeadlessJsTaskContext.getInstance(context)
+            .startTask(HeadlessJsTaskConfig("CozytrackRoom", Arguments.createMap(), 0, true))
+    }
+
+    private fun releaseRoom() {
+        val context = appContext.reactContext ?: return
+        roomTask?.let { HeadlessJsTaskContext.getInstance(context as ReactContext).finishTask(it) }
+        roomTask = null
+        RoomService.release(context)
     }
 
     override fun definition() = ModuleDefinition {
@@ -49,6 +75,13 @@ class CozytrackRecordingModule : Module() {
             check(!recorder.isActive(id)) { "Cannot discard an active recording" }
             files.remove(id)
         }
+        AsyncFunction("holdRoom") Coroutine { ->
+            withContext(Dispatchers.IO) { RoomService.hold(requireNotNull(appContext.reactContext)) }
+            withContext(Dispatchers.Main) { keepTimersRunning() }
+        }
+        AsyncFunction("releaseRoom") { releaseRoom() }
+        AsyncFunction("moveToBackground") { appContext.currentActivity?.moveTaskToBack(true) ?: false }
+        Function("isRoomHeld") { RoomService.isHolding }
         AsyncFunction("startRecording") { id: String -> recorder.start(id) }
         AsyncFunction("interruptRecording") { message: String -> recorder.interrupt(message) }
         AsyncFunction("stopRecording") { recorder.stop() }
@@ -61,6 +94,11 @@ class CozytrackRecordingModule : Module() {
         }.runOnQueue(networkQueue)
         OnActivityEntersBackground { recorder.setForeground(false) }
         OnActivityEntersForeground { recorder.setForeground(true) }
-        OnDestroy { networkQueue.launch { recorder.release() } }
+        OnCreate { RoomService.onReleased = { recorder.roomReleased() } }
+        OnDestroy {
+            RoomService.onReleased = null
+            releaseRoom()
+            networkQueue.launch { recorder.release() }
+        }
     }
 }

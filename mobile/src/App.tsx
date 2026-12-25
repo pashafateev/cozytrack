@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   Alert,
   AppState,
+  BackHandler,
   Button,
   PermissionsAndroid,
   Platform,
@@ -54,6 +55,8 @@ export default function App() {
   const acting = useRef(false);
   const foreground = useRef(AppState.currentState === "active");
   const alive = useRef(true);
+  // Once in a room, Android lets the app keep recording off screen.
+  const canRecord = () => foreground.current || nativeRecording.isRoomHeld();
 
   async function refreshBackups() {
     const recordings = await localRecordingStore.list();
@@ -62,7 +65,7 @@ export default function App() {
 
   async function reconcile() {
     const current = session.current;
-    if (!current?.ready || !foreground.current || current.reconciling) return;
+    if (!current?.ready || !canRecord() || current.reconciling) return;
     current.reconciling = true;
     try {
       await current.coordinator.reconcile();
@@ -109,7 +112,7 @@ export default function App() {
       foreground.current = state === "active";
       if (foreground.current) {
         void reconcile();
-      } else {
+      } else if (!canRecord()) {
         void stopInterrupted("App left the foreground; local audio may be incomplete").catch((failure) => {
           if (alive.current) setError(message(failure));
         });
@@ -140,6 +143,16 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!connected) return;
+    // Android's default closes the screen, which would leave the room and end the take.
+    const back = BackHandler.addEventListener("hardwareBackPress", () => {
+      void nativeRecording.moveToBackground();
+      return true;
+    });
+    return () => back.remove();
+  }, [connected]);
+
   async function run(action: () => Promise<void>) {
     if (acting.current) return;
     acting.current = true;
@@ -169,6 +182,11 @@ export default function App() {
     if (permission !== PermissionsAndroid.RESULTS.GRANTED) throw new Error("Microphone permission is required");
     if (Number(Platform.Version) >= 31) {
       await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT);
+      requireJoining();
+    }
+    if (Number(Platform.Version) >= 33) {
+      // Shows that the microphone stays on off screen. Recording works if refused.
+      await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
       requireJoining();
     }
     const api = new HttpSessionApi({ origin: origin.trim(), fetch: nativeFetch, allowInsecureDevelopment: __DEV__ });
@@ -217,9 +235,10 @@ export default function App() {
       },
       onParticipants: (names) => { if (alive.current) setParticipants(names); },
       onError: (failure) => { if (alive.current) setError(message(failure)); },
+      keepAlive: { start: () => nativeRecording.holdRoom(), stop: () => nativeRecording.releaseRoom() },
     });
     conversation.onControlMessage((data, sender) => {
-      if (!current?.ready || !foreground.current) return;
+      if (!current?.ready || !canRecord()) return;
       void coordinator.handleControl(data, sender).then(refreshBackups).catch((failure) => {
         if (alive.current) setError(message(failure));
       });
@@ -276,8 +295,9 @@ export default function App() {
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
         <Text style={styles.title}>Cozytrack guest pilot</Text>
         <Text style={styles.warning}>
-          Technical feasibility build — not production recording support. Keep this screen open and use headphones.
-          Leaving the foreground interrupts local recording; background, lock-screen and Bluetooth quality are not verified.
+          Technical feasibility build — not production recording support. Use headphones.
+          Recording continues while the phone is locked or another app is open; closing the app stops it.
+          Bluetooth quality is not verified.
           Do not use this build for irreplaceable takes.
           Local copies are lost if the app is uninstalled or its data is cleared.
         </Text>

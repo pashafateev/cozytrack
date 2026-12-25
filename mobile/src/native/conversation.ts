@@ -13,6 +13,8 @@ type ConversationOptions = {
   onConnection: (state: string) => void;
   onParticipants: (names: string[]) => void;
   onError: (error: unknown) => void;
+  /** Lets the microphone and connection survive a locked phone or another app. */
+  keepAlive?: { start(): Promise<void>; stop(): Promise<void> };
 };
 
 /**
@@ -69,6 +71,9 @@ export class LiveKitConversation implements ConversationTransport {
       throw new Error("LiveKit requires a configured wss:// URL");
     }
     try {
+      // Android only allows this while the app is still on screen.
+      await this.options.keepAlive?.start().catch((error: unknown) => this.options.onError(error));
+      this.requireOpen();
       // The session defaults to call mode, which records from the back mic at one
       // low gain. app.config.ts audioType only covers playback, so set it here too.
       await AudioSession.configureAudio({
@@ -136,7 +141,11 @@ export class LiveKitConversation implements ConversationTransport {
       this.track = null;
       this.controlListeners.clear();
       this.room.removeAllListeners();
-      await AudioSession.stopAudioSession();
+      try {
+        await AudioSession.stopAudioSession();
+      } finally {
+        await this.options.keepAlive?.stop();
+      }
     }
   }
 }

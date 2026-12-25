@@ -105,6 +105,26 @@ Still open:
 - Echo when the guest uses the phone's speaker, now that call mode is off.
 - Distortion with a louder or closer speaker: peaks were already near full scale.
 
+## Locked phone and background, Galaxy A15 (Android 16), 2026-12-24
+
+Local studio over Wi-Fi, automated host, debug build, all takes under a minute.
+
+| Case | Before | After |
+|---|---|---|
+| Lock for ~16 s mid-take | First 11.8 s stranded on the phone, locked part never recorded, host got the last 15.0 s marked complete | One 42.3 s take, no silence |
+| Host starts and stops while the screen is off | Not run | 10.0 s take uploaded before the phone was woken |
+| Back mid-take | Left the room, take ended | Take continued, 9.5 s |
+| Host starts a take while Recents is open | Not run | 8.9 s take, no disconnect |
+| App swiped away mid-take | Not run | Microphone off, room left, audio retained as interrupted |
+
+The service alone was not enough. React Native runs JavaScript timers on screen
+frames, and Android sent none to the hidden app (about 90 per second on screen,
+0 on the home screen or locked). LiveKit timeouts then expired late and dropped
+the room. `RoomFrames.kt` supplies a clock tick instead; the app's 5 s recording
+check then ran at its normal rate in every state.
+
+Still open: a long locked take, battery savers, a phone call, other devices.
+
 ## Remaining acceptance matrix
 
 No row below is a passed device result. Populate device model/OS, dependency
@@ -120,7 +140,7 @@ the server recovery contract are ready.
 | Network loss while capture remains local | Not run; source borrowing alone does not prove Android device continuity. |
 | Interrupted upload/process kill/relaunch and explicit retry | Not run on Android; delayed server upload also has the proven terminal-recovery blocker. |
 | Host stop missed during room disconnect, then resume | Core snapshot/stop races tested; device/server path not run. |
-| Background, lock, audio-focus interruption | Continuous background/lock recording is unsupported in this prototype; native foreground interruption/retention behavior still needs device validation. |
+| Background, lock, audio-focus interruption | Lock and background pass in short takes on one Galaxy A15 (above). Long locked takes and audio-focus interruption not run. |
 | Wired/Bluetooth route changes, unsupported sample formats | Not run; route-quality support must not be advertised yet. |
 
 ## Review follow-ups addressed in source

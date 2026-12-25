@@ -82,8 +82,10 @@ The prototype uses a separate Expo development build, a user-provided LiveKit
 microphone track, and an Android native PCM listener attached to LiveKit's
 capture dispatcher. It persists PCM privately and retries MediaCodec/WebM
 encoding from disk. This is the proposed shared-capture mechanism, not proof of
-quality, underlying audio-device continuity, or iOS viability. Backgrounding
-interrupts local capture rather than claiming unverified continuity.
+quality, underlying audio-device continuity, or iOS viability. A microphone
+foreground service holds capture and the room while the guest is off screen; it
+is measured on one device so far (see `evidence.md`). If Android refuses it,
+backgrounding interrupts local capture.
 
 Apply is paused: native build/device checks require an Android SDK/device, and
 the final-only local-file approach has exposed a server-contract gate. Existing
