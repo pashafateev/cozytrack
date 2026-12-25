@@ -20,6 +20,12 @@ function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error("Recording operation failed");
 }
 
+/** Offline, a lost response, or a busy server; not a refusal that would repeat. */
+function mayPass(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status !== "number" || status >= 500 || status === 408 || status === 429;
+}
+
 function checkDuration(durationMs: number): void {
   if (!Number.isFinite(durationMs) || durationMs < 0) throw new Error("Invalid local recording duration");
 }
@@ -55,6 +61,9 @@ export class RecordingCoordinator {
   private readonly closedTakes = new Set<string>();
   private recovered = false;
   private stopRevision = 0;
+  private startPending = false;
+  /** Admission whose outcome is unknown. Repeating its id cannot add a segment. */
+  private admission: { takeId: string; id: string } | null = null;
   private nextSnapshot = 0;
   private latestSnapshot: { sequence: number; take: RecordingTake | null } | null = null;
   private phase: CoordinatorState["phase"] = "idle";
@@ -175,20 +184,55 @@ export class RecordingCoordinator {
     return this.reconcileHint();
   }
 
-  private reconcileHint(
+  /**
+   * Like reconcile(), but resolves once local capture matches the server. An
+   * earlier take's upload continues, so the next check is not held up by it.
+   */
+  async catchUp(): Promise<void> {
+    const stopped = await this.followServer();
+    if (stopped && !stopped.interrupted) this.uploadInBackground(stopped.id);
+  }
+
+  /**
+   * True after the network, not the microphone or a refusal, prevented a start.
+   * The host sends its start once, so the caller should catchUp() until cleared.
+   */
+  needsStartRetry(): boolean {
+    return this.startPending;
+  }
+
+  private uploadInBackground(id: string): void {
+    void this.retryUpload(id).catch(() => { /* Already reported; the recording is retained. */ });
+  }
+
+  private async reconcileHint(
     hint?: Extract<ControlMessage, { type: "recording_start" }>,
   ): Promise<void> {
+    const stopped = await this.followServer(hint);
+    if (stopped && !stopped.interrupted) await this.retryUpload(stopped.id);
+  }
+
+  private followServer(
+    hint?: Extract<ControlMessage, { type: "recording_start" }>,
+  ): Promise<LocalRecording | null> {
     const revision = this.stopRevision;
     const sequence = ++this.nextSnapshot;
     const local = (async () => {
       this.requireRecovery();
       // Reads must not own the local transition queue: a lost HTTP response
       // must never prevent a host stop or native interruption from closing audio.
-      const state = await this.deps.sessionApi.getRecordingState(this.deps.guest.sessionId);
+      let state: RecordingState;
+      try {
+        state = await this.deps.sessionApi.getRecordingState(this.deps.guest.sessionId);
+      } catch (error) {
+        if (revision === this.stopRevision && !this.active) this.startPending = mayPass(error);
+        throw error;
+      }
       if (revision !== this.stopRevision ||
         sequence < (this.latestSnapshot?.sequence ?? 0)) return null;
       const take = activeTake(state, this.deps.guest.sessionId);
       this.latestSnapshot = { sequence, take };
+      this.startPending = false;
       return this.enqueue(async () => {
         // Guard the entire snapshot, including its stop decision. An older
         // inactive response must not stop a capture begun by a newer read.
@@ -208,9 +252,7 @@ export class RecordingCoordinator {
         return stopped;
       });
     })();
-    return this.observe(local).then(async (stopped) => {
-      if (stopped && !stopped.interrupted) await this.retryUpload(stopped.id);
-    });
+    return this.observe(local);
   }
 
   private canCapture(take: RecordingTake, revision: number): boolean {
@@ -233,14 +275,21 @@ export class RecordingCoordinator {
     this.emit();
     let recording: LocalRecording | null = null;
     try {
-      const id = this.deps.generateId();
+      const id = this.admission?.takeId === take.id ? this.admission.id : this.deps.generateId();
       if (!isNonEmptyString(id)) throw new Error("A new recording id is required");
+      this.admission = null;
       const target = await this.deps.sessionApi.beginRecording({
         sessionId: this.deps.guest.sessionId,
         takeId: take.id,
         sessionStartedAt: take.startedAt,
         trackId: id,
         participantName: this.deps.guest.name,
+      }).catch((error: unknown) => {
+        if (mayPass(error) && this.canCapture(take, revision)) {
+          this.startPending = true;
+          this.admission = { takeId: take.id, id };
+        }
+        throw error;
       });
       if (target.segmentId !== id || !isNonEmptyString(target.trackId) ||
         !isNonEmptyString(target.recordingToken)) throw new Error("Initial recording identity mismatch");
@@ -312,9 +361,7 @@ export class RecordingCoordinator {
    */
   async stopCapture(): Promise<void> {
     const recording = await this.endCapture(false);
-    if (recording && !recording.interrupted) {
-      void this.retryUpload(recording.id).catch(() => { /* Already reported. */ });
-    }
+    if (recording && !recording.interrupted) this.uploadInBackground(recording.id);
   }
 
   private async stopLocal(hostStopped: boolean): Promise<void> {
@@ -324,6 +371,8 @@ export class RecordingCoordinator {
 
   private endCapture(hostStopped: boolean): Promise<LocalRecording | null> {
     this.stopRevision += 1;
+    this.startPending = false;
+    this.admission = null;
     return this.observe(this.enqueue(async () => {
       if (hostStopped && this.active) this.closedTakes.add(this.active.identity.takeId);
       return this.finishCapture();

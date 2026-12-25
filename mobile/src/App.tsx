@@ -72,7 +72,9 @@ export default function App() {
     if (!current?.ready || !canRecord() || current.reconciling) return;
     current.reconciling = true;
     try {
-      await current.coordinator.reconcile();
+      const retrying = current.coordinator.needsStartRetry();
+      await current.coordinator.catchUp();
+      if (retrying && alive.current) setError(null);
       await refreshBackups();
     } catch (failure) {
       if (alive.current) setError(message(failure));
@@ -129,10 +131,16 @@ export default function App() {
     const timer = setInterval(() => {
       if (session.current?.coordinator.getState().phase === "recording") void reconcile();
     }, 5000);
+    // The host sends its start once. If the network failed at that moment, try
+    // again soon: every second until it works is missing from the take.
+    const startRetry = setInterval(() => {
+      if (session.current?.coordinator.needsStartRetry()) void reconcile();
+    }, 2000);
     return () => {
       alive.current = false;
       joinRevision.current += 1;
       clearInterval(timer);
+      clearInterval(startRetry);
       nativeErrors.remove();
       appState.remove();
       const current = session.current;
