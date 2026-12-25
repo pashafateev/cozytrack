@@ -42,12 +42,22 @@ export async function receiveFullRecording(
     );
   }
 
+  // Figures measured from the rebuilt file no longer apply. On a retry the
+  // stored ones already describe the full recording, which cannot have changed.
+  // Either way, a request that leaves a figure out must not blank it.
+  const { fullRecordingReceivedAt } = await db.trackSegment.findUniqueOrThrow({
+    where: { id: segmentId },
+    select: { fullRecordingReceivedAt: true },
+  });
+  const reported = Object.fromEntries(
+    Object.entries(figures).filter(([, value]) => value != null),
+  );
   const now = new Date();
   await db.trackSegment.update({
     where: { id: segmentId },
     data: {
-      ...SOURCE_BOUND_FIGURES_CLEARED,
-      ...figures,
+      ...(fullRecordingReceivedAt ? {} : SOURCE_BOUND_FIGURES_CLEARED),
+      ...reported,
       status: "complete",
       completedAt: now,
       fullRecordingReceivedAt: now,
