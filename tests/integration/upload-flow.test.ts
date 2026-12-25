@@ -1404,4 +1404,58 @@ describe("full recording arriving after a rebuild from chunks", () => {
     });
     expect(track.replacedAfterFinalizeAt).not.toBeNull();
   });
+
+  it("keeps figures an earlier attempt reported when a retry leaves them out", async () => {
+    const { sessionId, trackId } = await rebuiltTrack();
+    const captureStats = {
+      captureWallDurationMs: 118,
+      recorderUserAgent: "Integration Browser",
+    };
+    const refused = await completeAsHost({
+      sessionId,
+      trackId,
+      durationMs: 120,
+      captureStats,
+    });
+    expect(refused.status).toBe(409);
+
+    await modules.s3.putObjectBytes(
+      modules.s3.trackSegmentFullRecordingKey(sessionId, trackId, trackId),
+      new Uint8Array(await makeTinyWebm(440)),
+    );
+    expect((await completeAsHost({ sessionId, trackId })).status).toBe(200);
+
+    await expect(
+      modules.db.track.findUnique({
+        where: { id: trackId },
+        include: { segments: true },
+      }),
+    ).resolves.toMatchObject({
+      durationMs: 120,
+      segments: [{ durationMs: 120, ...captureStats }],
+    });
+  });
+
+  it("keeps the first attempt's figures when a retry follows a failed rebuild", async () => {
+    const { sessionId, trackId } = await rebuiltTrack();
+    await modules.s3.putObjectBytes(
+      modules.s3.trackSegmentFullRecordingKey(sessionId, trackId, trackId),
+      new Uint8Array(await makeTinyWebm(440)),
+    );
+    // Left by an attempt that received the recording but could not rebuild.
+    await modules.db.trackSegment.update({
+      where: { id: trackId },
+      data: {
+        fullRecordingReceivedAt: new Date(),
+        durationMs: 120,
+        driftPpm: 42,
+      },
+    });
+
+    expect((await completeAsHost({ sessionId, trackId })).status).toBe(200);
+
+    await expect(
+      modules.db.trackSegment.findUnique({ where: { id: trackId } }),
+    ).resolves.toMatchObject({ durationMs: 120, driftPpm: 42 });
+  });
 });
