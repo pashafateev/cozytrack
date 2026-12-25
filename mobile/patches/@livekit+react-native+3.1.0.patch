@@ -1,0 +1,33 @@
+diff --git a/node_modules/@livekit/react-native/android/src/main/java/com/livekit/reactnative/LiveKitReactNative.kt b/node_modules/@livekit/react-native/android/src/main/java/com/livekit/reactnative/LiveKitReactNative.kt
+index ab5bf55..e29724e 100644
+--- a/node_modules/@livekit/react-native/android/src/main/java/com/livekit/reactnative/LiveKitReactNative.kt
++++ b/node_modules/@livekit/react-native/android/src/main/java/com/livekit/reactnative/LiveKitReactNative.kt
+@@ -3,7 +3,7 @@ package com.livekit.reactnative
+ import android.annotation.SuppressLint
+ import android.app.Application
+ import android.content.Context
+-import android.os.Build
++import android.media.MediaRecorder
+ import com.livekit.reactnative.audio.AudioType
+ import com.livekit.reactnative.audio.processing.AudioProcessingController
+ import com.livekit.reactnative.audio.processing.AudioRecordSamplesDispatcher
+@@ -85,11 +85,15 @@ object LiveKitReactNative {
+     }
+ 
+     private fun setupAdm(context: Context) {
+-        val useHardwareAudioProcessing = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+-
++        // Cozytrack: the local recorder taps these raw AudioRecord samples.
++        // VOICE_COMMUNICATION engages the device's call DSP (band-limited to
++        // ~8 kHz and noise-gated on Samsung), and Android's hardware AEC/NS
++        // effects attach to the same stream, so both would land in the take.
++        // Any live-feed processing must use WebRTC's software APM instead.
+         adm = JavaAudioDeviceModule.builder(context)
+-            .setUseHardwareAcousticEchoCanceler(useHardwareAudioProcessing)
+-            .setUseHardwareNoiseSuppressor(useHardwareAudioProcessing)
++            .setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
++            .setUseHardwareAcousticEchoCanceler(false)
++            .setUseHardwareNoiseSuppressor(false)
+             .setAudioAttributes(audioType.audioAttributes)
+             .setSamplesReadyCallback(audioRecordSamplesDispatcher)
+             .createAudioDeviceModule()

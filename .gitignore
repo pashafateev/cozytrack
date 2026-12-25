@@ -40,3 +40,10 @@ next-env.d.ts
 # IDE
 .vscode/
 .idea/
+
+# standalone native guest pilot
+/mobile/node_modules/
+/mobile/.expo/
+/mobile/android/
+/mobile/ios/
+/mobile/dist/
