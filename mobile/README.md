@@ -142,11 +142,13 @@ not extend upload authorization indefinitely.
   browser recorder does. Server-side orphan recovery cannot recover phone-only
   audio. A 30-minute PCM16 mono 48 kHz take uses about 173 MB before the final
   compressed artifact and temporary encoding overhead.
-- Existing server orphan recovery can terminally fail a quiet track before this
-  client uploads its retained media. The current presign endpoint then returns
-  409 even with valid guest or recording-token auth. The client retains the files;
-  there is no authorized client-only bypass. Do not claim delayed upload recovery
-  is solved until that contract decision is resolved.
+- Server recovery can mark a quiet track failed before this client uploads its
+  retained media. The server still accepts the full recording afterwards, unless
+  the session's files were purged. The phone must be running against a server
+  that includes that change.
+- A recording's upload token lasts 12 hours. After that, a retry uses the guest's
+  current sign-in for the same session. If that has expired too, join again with
+  a fresh invite before retrying.
 - On backgrounding, the native module stops accepting PCM and drains it even if
   JavaScript is suspended. Retained audio is marked interrupted, not automatically
   uploaded as a complete take. Resuming reconciles current host state and can

@@ -19,7 +19,15 @@ marked failed, provided its segment never completed and the session's files were
 not purged. The final object stays create-only. A completed track, including one
 rebuilt from chunks, is still protected. The compatibility test now asserts that
 the late upload is accepted, and `tests/integration/upload-flow.test.ts` covers
-it against real Postgres and S3-compatible storage. The original finding follows.
+it against real Postgres and S3-compatible storage.
+
+Verified on the A15 the same day: the phone went offline 5 s into a take, the
+host stopped, the server failed the track, and the phone's automatic upload
+completed about 4 s after the connection returned (34.5 s file). A recording
+retained for 22 hours then exposed a second gap: its 12-hour upload token had
+expired and the app omitted the guest's sign-in, so the server answered 401. The
+app now falls back to the sign-in, and that recording uploaded byte for byte.
+The original finding follows.
 
 The native prototype retains PCM on the phone and produces/uploads a final WebM
 on stop. It does not yet send the browser recorder's periodic S3 chunk backups.

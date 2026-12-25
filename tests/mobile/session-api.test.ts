@@ -227,6 +227,41 @@ describe("recording-scoped final upload requests", () => {
     });
   });
 
+  const completed = {
+    id: identity.trackId, sessionId: identity.sessionId, takeId: identity.takeId,
+    participantId: identity.participantId, status: "complete",
+  };
+  it.each([
+    ["presign", target, (api: HttpSessionApi) => api.presignFinal(identity)],
+    ["complete", completed, (api: HttpSessionApi) => api.completeRecording(identity, 100)],
+  ] as const)("falls back to the guest's sign-in when the recording token has expired (%s)", async (path, body, send) => {
+    const { api, fetch } = setup(body);
+    fetch.mockResolvedValueOnce(response({ error: "unauthorized" }, 401));
+
+    expect(await send(api)).toEqual(body);
+
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const [url, retry] = fetch.mock.calls[1];
+    expect(url).toBe(`${origin}/api/upload/${path}`);
+    expect(retry.credentials).toBe("include");
+    expect(retry.headers).toEqual({ "Content-Type": "application/json" });
+    expect(retry.body).toBe(fetch.mock.calls[0][1].body);
+  });
+
+  it("does not retry with the guest's sign-in for any other refusal", async () => {
+    const { api, fetch } = setup(target);
+    fetch.mockResolvedValueOnce(response({}, 409));
+    await expect(api.presignFinal(identity)).rejects.toMatchObject({ status: 409 });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("reports the refusal when the guest's sign-in has expired too", async () => {
+    const { api, fetch } = setup(target);
+    fetch.mockResolvedValue(response({}, 401));
+    await expect(api.presignFinal(identity)).rejects.toMatchObject({ status: 401 });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("refuses a retained recording from a different origin before sending its token", async () => {
     const { api, fetch } = setup({}, { origin: "https://second.example" });
     await expect(api.presignFinal(identity)).rejects.toThrow(/origin/);

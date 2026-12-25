@@ -85,6 +85,22 @@ export class HttpSessionApi implements SessionApi {
     return object(await response.json());
   }
 
+  /**
+   * The recording token outlives a lost guest cookie, but not forever (12 hours).
+   * A retained recording retried later is authorised by the guest's current
+   * sign-in for the same session instead, which the server also accepts.
+   */
+  private async uploadRequest(
+    path: string, body: Record<string, unknown>, recordingToken: string,
+  ): Promise<Record<string, unknown>> {
+    try {
+      return await this.request(path, "POST", body, recordingToken);
+    } catch (error) {
+      if (!(error instanceof SessionApiError) || error.status !== 401) throw error;
+      return await this.request(path, "POST", body);
+    }
+  }
+
   async acceptInvite(inviteUrl: string, name: string): Promise<GuestIdentity> {
     const invite = parseInviteUrl(inviteUrl, this.origin, this.options);
     const displayName = requiredString(name, "guest name").trim().slice(0, 80);
@@ -212,7 +228,7 @@ export class HttpSessionApi implements SessionApi {
 
   async presignFinal(identity: RecordingIdentity): Promise<UploadTarget> {
     this.checkIdentity(identity);
-    const response = await this.request("/api/upload/presign", "POST", {
+    const response = await this.uploadRequest("/api/upload/presign", {
       sessionId: identity.sessionId,
       trackId: identity.trackId,
       segmentId: identity.segmentId,
@@ -228,7 +244,7 @@ export class HttpSessionApi implements SessionApi {
   async completeRecording(identity: RecordingIdentity, durationMs: number): Promise<UploadedTrack> {
     this.checkIdentity(identity);
     duration(durationMs);
-    const response = await this.request("/api/upload/complete", "POST", {
+    const response = await this.uploadRequest("/api/upload/complete", {
       sessionId: identity.sessionId,
       trackId: identity.trackId,
       segmentId: identity.segmentId,

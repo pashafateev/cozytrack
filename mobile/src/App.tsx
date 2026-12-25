@@ -278,7 +278,7 @@ export default function App() {
         <Text style={styles.warning}>
           Technical feasibility build — not production recording support. Keep this screen open and use headphones.
           Leaving the foreground interrupts local recording; background, lock-screen and Bluetooth quality are not verified.
-          Server recovery can currently reject a delayed upload; do not use this build for irreplaceable takes.
+          Do not use this build for irreplaceable takes.
           Local copies are lost if the app is uninstalled or its data is cleared.
         </Text>
         {!connected ? (
