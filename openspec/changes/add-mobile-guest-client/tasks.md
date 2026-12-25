@@ -1,11 +1,8 @@
 # Tasks
 
-Apply status: **paused at feasibility gates**. Prototype source and automated
-protocol checks exist; Android compilation/device checks are blocked by the
-missing SDK, and final-only native upload has a demonstrated server recovery
-incompatibility. See [evidence.md](./evidence.md) for implemented portions,
-commands/results, and the required contract decision. Unchecked tasks retain
-their original acceptance criteria; source existence alone does not complete them.
+Apply status: **pilot working on one phone.** Unchecked tasks still have at least
+one acceptance criterion without a result. See [evidence.md](./evidence.md) for
+what passed and what remains.
 
 ## 1. Mobile workspace and guest protocol boundaries
 

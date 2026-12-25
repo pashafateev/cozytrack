@@ -1,8 +1,7 @@
 # Cozytrack native guest feasibility pilot
 
-**Status: implementation prototype, not supported mobile recording.** Native
-compilation and physical-device acceptance are not yet established. A proven
-server recovery incompatibility also blocks pilot acceptance; see
+**Status: pilot, not supported mobile recording.** It works on one Galaxy A15;
+other phones, phone calls, and headsets are untested. For the results and gaps, see
 [`evidence.md`](../openspec/changes/add-mobile-guest-client/evidence.md).
 Do not use this build for irreplaceable recordings or distribute it as production
 support.
@@ -114,9 +113,8 @@ Expo Go cannot load this custom native module.
 3. Grant microphone access. Use wired headphones initially; built-in speakers,
    Bluetooth routing, actual processing quality, and interruptions require
    separate device evidence.
-4. Keep the app visible. Only the desktop host controls recording. The app polls
-   authoritative take state while foregrounded and capturing, in addition to receiving room
-   controls, so a missed control is not its sole lifecycle authority.
+4. Only the desktop host controls recording. The phone may be locked or in
+   another app. The app polls authoritative take state in addition to receiving room controls, so a missed control is not its sole lifecycle authority.
 5. Leave the room using the client control. Local capture is finalized/retained
    before its shared microphone is released. A failed transfer retains local
    recovery state; it must not be mistaken for a complete participant track.
@@ -142,6 +140,9 @@ not extend upload authorization indefinitely.
   browser recorder does. Server-side orphan recovery cannot recover phone-only
   audio. A 30-minute PCM16 mono 48 kHz take uses about 173 MB before the final
   compressed artifact and temporary encoding overhead.
+- Converting to WebM starts only after stop and runs at about 4x real time on the
+  Galaxy A15, so a 30 minute take reached the host about 8 minutes late. See
+  [issue 230](https://github.com/pashafateev/cozytrack/issues/230).
 - Server recovery can mark a quiet track failed before this client uploads its
   retained media. The server still accepts the full recording afterwards, unless
   the session's files were purged. The phone must be running against a server
@@ -152,7 +153,7 @@ not extend upload authorization indefinitely.
 - While the guest is in a room, a microphone foreground service and its "Connected
   to the studio" notification keep recording and the connection going with the
   phone locked or another app open. Verified on one Galaxy A15 only, in takes
-  under a minute. Android skips the notification if the guest refuses it.
+  of up to 30 minutes. Android skips the notification if the guest refuses it.
 - If Android refuses that service, the app says so and backgrounding interrupts
   capture as before: audio is retained and marked interrupted, not uploaded as a
   complete take, and resuming can begin a new segment.
@@ -172,5 +173,5 @@ not extend upload authorization indefinitely.
   recording. No OS backup, audio export/share feature, or app-store release is
   included.
 
-All device checks and the blocked server interaction are tracked in the OpenSpec
+Device checks and their results are tracked in the OpenSpec
 evidence document. Keep the change open; do not archive it as implemented.

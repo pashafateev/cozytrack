@@ -2,13 +2,12 @@
 
 ## Outcome
 
-**Apply is paused at feasibility gates, not complete.** The guest protocol,
-coordinator, minimal Android guest app, native shared-microphone recorder,
-private storage/HTTP adapters, and focused tests are implemented as a prototype.
-The Android SDK/device toolchain is absent, so Kotlin compilation, native tests,
-and device behavior are not established. A server-contract incompatibility is
-also demonstrated below. No server route, auth policy, or database schema was
-changed to conceal it.
+**A pilot that works on one phone, not a supported client.** The Android guest
+app builds, joins a desktop-hosted room, records, and delivers its take to the
+host on a Galaxy A15 (Android 16). Recovery after an offline take needed one
+change to the presign route, described below. No auth policy or database schema
+changed. Other phones, long sessions with a live conversation, headsets, and
+phone calls are untested; the matrix at the end lists what remains.
 
 ## Resolved blocker: phone-only audio and terminal server recovery
 
@@ -54,6 +53,9 @@ guarantee recovery after a wholly offline take. Preserve finalized-session
 restrictions and immutable accepted artifacts in any follow-on design.
 
 ## Checks actually run
+
+This table is from the first prototype, before an Android SDK was available. The
+native build and unit tests have passed since; device results are further down.
 
 | Check | Result and limit |
 |---|---|
@@ -107,7 +109,8 @@ Still open:
 
 ## Locked phone and background, Galaxy A15 (Android 16), 2026-12-24
 
-Local studio over Wi-Fi, automated host, debug build, all takes under a minute.
+Local studio over Wi-Fi, automated host, debug build, all takes under a
+minute except the 30 min one.
 
 | Case | Before | After |
 |---|---|---|
@@ -128,22 +131,22 @@ The 494 s is preparation on the phone: the upload itself took under 2 s on the
 local network. Encoding runs at about 4x real time with the screen on or off
 (20 s take: about 5 s, screen on), and only starts after the take stops.
 
-Still open: that delay, the battery saver setting, a phone call, other devices.
+That delay is [issue 230](https://github.com/pashafateev/cozytrack/issues/230).
+
+Still open: the battery saver setting, a phone call, other devices.
 
 ## Remaining acceptance matrix
 
-No row below is a passed device result. Populate device model/OS, dependency
-versions, exact steps, output artifacts, and measured failures when tooling and
-the server recovery contract are ready.
+Device results are from one Galaxy A15 (Android 16) against a local studio.
 
 | Gate | Current status |
 |---|---|
-| Native debug build and native storage/cookie unit tests | Blocked: Android SDK missing. |
-| Guest invite, cookie renewal/restart, initial presign, LiveKit token | Not run on Android; mocked protocol/native test sources only. |
-| Native WebM/Opus accepted, downloaded, decoded, and multi-segment remuxed | Not run; codec/muxer and backend compatibility remain unproven. |
-| 20–30 minute local recording with simultaneous LiveKit conversation | Not run; compare decoded content/duration, dropouts, clipping, actual processing, and drift against a known reference. |
-| Network loss while capture remains local | Not run; source borrowing alone does not prove Android device continuity. |
-| Interrupted upload/process kill/relaunch and explicit retry | Not run on Android; delayed server upload also has the proven terminal-recovery blocker. |
+| Native debug build and native storage/cookie unit tests | Pass: debug build and 12 native unit tests. |
+| Guest invite, cookie renewal/restart, initial presign, LiveKit token | Invite, sign-in, presign and room join pass. Cookie renewal over a long session not run. |
+| Native WebM/Opus accepted, downloaded, decoded, and multi-segment remuxed | Single-segment takes are accepted, downloaded and decoded. Multi-segment remux not run. |
+| 20–30 minute local recording with simultaneous LiveKit conversation | 30 min locked take has the right length and no gaps. Drift, and a two-way conversation for that long, not run. |
+| Network loss while capture remains local | Pass: offline 5 s into a take, 34.5 s file uploaded after reconnecting. |
+| Interrupted upload/process kill/relaunch and explicit retry | Retry after failure and after token expiry pass. Swiping the app away keeps the take as interrupted; it does not upload by itself. |
 | Host stop missed during room disconnect, then resume | Core snapshot/stop races tested; device/server path not run. |
 | Background, lock, audio-focus interruption | Lock and background pass on one Galaxy A15 (above). A 30 min locked take passes. Audio-focus interruption not run. |
 | Wired/Bluetooth route changes, unsupported sample formats | Not run; route-quality support must not be advertised yet. |
