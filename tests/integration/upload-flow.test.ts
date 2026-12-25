@@ -947,3 +947,317 @@ describe("recording upload service integration", () => {
     ).resolves.toEqual(new Uint8Array([1, 2, 5, 6]));
   });
 });
+
+// Issue #226: the guest went offline before the end of the take, so recovery
+// rebuilt the segment from the chunk parts that arrived. The recorder's own
+// full recording turns up afterwards.
+describe("full recording arriving after a rebuild from chunks", () => {
+  const SHORT = new Uint8Array([1, 2, 3, 4]);
+
+  function tokenHeader(recordingToken: string) {
+    return { "x-cozytrack-recording-token": recordingToken };
+  }
+
+  async function presign(
+    recordingToken: string,
+    body: { sessionId: string; trackId: string; partNumber: number; segmentId?: string },
+  ) {
+    return modules.presignUpload(
+      postJson("/api/upload/presign", body, tokenHeader(recordingToken)),
+    );
+  }
+
+  async function complete(
+    recordingToken: string,
+    body: Record<string, unknown> & { sessionId: string; trackId: string },
+  ) {
+    return modules.completeUpload(
+      postJson("/api/upload/complete", body, tokenHeader(recordingToken)),
+    );
+  }
+
+  async function urlOf(response: Response): Promise<string> {
+    expect(response.status).toBe(200);
+    return ((await response.json()) as { url: string }).url;
+  }
+
+  /** Two chunk parts arrive, the recorder disappears, recovery stitches them. */
+  async function rebuiltTrack(options: { secondPart?: number } = {}) {
+    const sessionId = await createSession("Late full recording");
+    const { recordingToken, trackId, url } = await startUpload(sessionId);
+    await putPresignedBytes(url, SHORT.slice(0, 2));
+    await putPresignedBytes(
+      await urlOf(
+        await presign(recordingToken, {
+          sessionId,
+          trackId,
+          partNumber: options.secondPart ?? 1,
+        }),
+      ),
+      SHORT.slice(2),
+    );
+    // Issued before the rebuild, used by a recorder that was slow or offline.
+    const heldUrl = await urlOf(
+      await presign(recordingToken, { sessionId, trackId, partNumber: 9999 }),
+    );
+    expect((await modules.recoverTrack(trackId)).status).toBe("complete");
+    return { sessionId, trackId, recordingToken, heldUrl };
+  }
+
+  async function stored(sessionId: string, trackId: string) {
+    return modules.s3.getObjectBytes(
+      modules.s3.trackRecordingKey(sessionId, trackId),
+    );
+  }
+
+  async function sessionTrack(sessionId: string) {
+    const { getSession } = await import("@/lib/sessions");
+    const body = (await (await getSession(sessionId)).json()) as {
+      tracks: Array<Record<string, unknown>>;
+    };
+    return body.tracks[0];
+  }
+
+  it("uses the full recording, keeps the rebuilt file, and then accepts nothing else", async () => {
+    const { sessionId, trackId, recordingToken } = await rebuiltTrack();
+    const full = new Uint8Array(await makeTinyWebm(440));
+
+    const url = await urlOf(
+      await presign(recordingToken, { sessionId, trackId, partNumber: 9999 }),
+    );
+    await putPresignedBytes(url, full);
+    const res = await complete(recordingToken, { sessionId, trackId, durationMs: 120 });
+
+    expect(res.status).toBe(200);
+    await expect(stored(sessionId, trackId)).resolves.toEqual(full);
+    await expect(
+      modules.s3.getObjectBytes(
+        modules.s3.trackSegmentSourceRecordingKey(sessionId, trackId, trackId),
+      ),
+    ).resolves.toEqual(SHORT);
+    const track = await modules.db.track.findUniqueOrThrow({
+      where: { id: trackId },
+      include: { segments: true },
+    });
+    expect(track).toMatchObject({
+      status: "complete",
+      durationMs: 120,
+      partial: false,
+      replacedAfterFinalizeAt: null,
+    });
+    expect(track.segments[0]).toMatchObject({
+      status: "complete",
+      recoveredFromChunks: false,
+      durationMs: 120,
+      encoderFamily: "ffmpeg",
+    });
+    expect(track.segments[0].encodedMediaDurationMs).toBeGreaterThan(0);
+
+    // The recorder's own recording is now final.
+    const again = await presign(recordingToken, { sessionId, trackId, partNumber: 9999 });
+    expect(again.status).toBe(409);
+    expect((await putPresignedBytesResponse(url, SHORT)).status).toBe(412);
+    expect(
+      (await complete(recordingToken, { sessionId, trackId, durationMs: 999 })).status,
+    ).toBe(200);
+    await expect(stored(sessionId, trackId)).resolves.toEqual(full);
+    await expect(
+      modules.db.track.findUnique({ where: { id: trackId } }),
+    ).resolves.toMatchObject({ durationMs: 120 });
+  });
+
+  it("records when the track changed after the session was finalized", async () => {
+    const { sessionId, trackId, recordingToken } = await rebuiltTrack();
+    const finalizedAt = new Date();
+    await modules.db.session.update({
+      where: { id: sessionId },
+      data: { status: "ready", finalizedAt },
+    });
+    const full = new Uint8Array(await makeTinyWebm(440));
+
+    await putPresignedBytes(
+      await urlOf(
+        await presign(recordingToken, { sessionId, trackId, partNumber: 9999 }),
+      ),
+      full,
+    );
+    const res = await complete(recordingToken, { sessionId, trackId, durationMs: 120 });
+
+    expect(res.status).toBe(200);
+    await expect(stored(sessionId, trackId)).resolves.toEqual(full);
+    const { getIngestSession } = await import("@/lib/sessions");
+    const ingest = (await (await getIngestSession(sessionId)).json()) as {
+      status: string;
+      tracks: Array<Record<string, unknown>>;
+    };
+    expect(ingest.status).toBe("ready");
+    expect(ingest.tracks[0]).toMatchObject({
+      status: "complete",
+      durationMs: 120,
+      rebuiltFromChunks: false,
+    });
+    expect(
+      Date.parse(ingest.tracks[0].replacedAfterFinalizeAt as string),
+    ).toBeGreaterThanOrEqual(finalizedAt.getTime());
+  });
+
+  it("does not confirm an upload that was blocked by the rebuilt file", async () => {
+    const { sessionId, trackId, recordingToken, heldUrl } = await rebuiltTrack();
+    const full = new Uint8Array(await makeTinyWebm(440));
+
+    // Clients read this 412 as "already stored" and go on to complete.
+    expect((await putPresignedBytesResponse(heldUrl, full)).status).toBe(412);
+    const refused = await complete(recordingToken, { sessionId, trackId, durationMs: 120 });
+    expect(refused.status).toBe(409);
+    await expect(stored(sessionId, trackId)).resolves.toEqual(SHORT);
+
+    // So the recorder still has its copy, and a retry gets through.
+    await putPresignedBytes(
+      await urlOf(
+        await presign(recordingToken, { sessionId, trackId, partNumber: 9999 }),
+      ),
+      full,
+    );
+    expect(
+      (await complete(recordingToken, { sessionId, trackId, durationMs: 120 })).status,
+    ).toBe(200);
+    await expect(stored(sessionId, trackId)).resolves.toEqual(full);
+  });
+
+  it("clears the partial marker once the gap has been filled", async () => {
+    const { sessionId, trackId, recordingToken } = await rebuiltTrack({ secondPart: 2 });
+    await expect(
+      modules.db.track.findUnique({ where: { id: trackId } }),
+    ).resolves.toMatchObject({ partial: true });
+
+    await putPresignedBytes(
+      await urlOf(
+        await presign(recordingToken, { sessionId, trackId, partNumber: 9999 }),
+      ),
+      await makeTinyWebm(440),
+    );
+    await complete(recordingToken, { sessionId, trackId, durationMs: 120 });
+
+    await expect(
+      modules.db.track.findUnique({ where: { id: trackId } }),
+    ).resolves.toMatchObject({ partial: false });
+  });
+
+  it("rebuilds a track with several segments from the full recording", async () => {
+    const { sessionId, trackId, recordingToken } = await rebuiltTrack();
+    const segmentId = `segment-${randomUUID()}`;
+    await modules.db.trackSegment.create({
+      data: {
+        id: segmentId,
+        trackId,
+        segmentIndex: 1,
+        s3Prefix: modules.s3.trackSegmentPrefix(sessionId, trackId, segmentId),
+        status: "complete",
+        durationMs: 200,
+      },
+    });
+    const second = new Uint8Array(await makeTinyWebm(660));
+    await modules.s3.putObjectBytes(
+      modules.s3.trackSegmentRecordingKey(sessionId, trackId, segmentId),
+      second,
+    );
+    const full = new Uint8Array(await makeTinyWebm(440));
+
+    await putPresignedBytes(
+      await urlOf(
+        await presign(recordingToken, { sessionId, trackId, partNumber: 9999 }),
+      ),
+      full,
+    );
+    const res = await complete(recordingToken, { sessionId, trackId, durationMs: 120 });
+
+    expect(res.status).toBe(200);
+    expect((await stored(sessionId, trackId)).byteLength).toBeGreaterThan(
+      Math.max(full.byteLength, second.byteLength),
+    );
+    await expect(
+      modules.db.track.findUnique({ where: { id: trackId } }),
+    ).resolves.toMatchObject({ status: "complete", durationMs: 320 });
+  });
+
+  it("keeps the track usable and unconfirmed when rebuilding it fails", async () => {
+    const { sessionId, trackId, recordingToken } = await rebuiltTrack();
+    // A second segment whose stored file cannot be read back as audio.
+    const segmentId = `segment-${randomUUID()}`;
+    await modules.db.trackSegment.create({
+      data: {
+        id: segmentId,
+        trackId,
+        segmentIndex: 1,
+        s3Prefix: modules.s3.trackSegmentPrefix(sessionId, trackId, segmentId),
+        status: "complete",
+        durationMs: 200,
+      },
+    });
+    const secondKey = modules.s3.trackSegmentRecordingKey(sessionId, trackId, segmentId);
+    await modules.s3.putObjectBytes(secondKey, new Uint8Array([9]));
+    await putPresignedBytes(
+      await urlOf(
+        await presign(recordingToken, { sessionId, trackId, partNumber: 9999 }),
+      ),
+      await makeTinyWebm(440),
+    );
+
+    const failed = await complete(recordingToken, { sessionId, trackId, durationMs: 120 });
+
+    expect(failed.status).toBe(500);
+    await expect(
+      modules.db.track.findUnique({ where: { id: trackId } }),
+    ).resolves.toMatchObject({ status: "complete" });
+    await expect(stored(sessionId, trackId)).resolves.toEqual(SHORT);
+    await expect(sessionTrack(sessionId)).resolves.toMatchObject({
+      rebuiltFromChunks: true,
+    });
+
+    await modules.s3.putObjectBytes(secondKey, new Uint8Array(await makeTinyWebm(660)));
+    // The retry's upload finds its own earlier file, which is safe to confirm.
+    const retryUrl = await urlOf(
+      await presign(recordingToken, { sessionId, trackId, partNumber: 9999 }),
+    );
+    expect((await putPresignedBytesResponse(retryUrl, SHORT)).status).toBe(412);
+    expect(
+      (await complete(recordingToken, { sessionId, trackId, durationMs: 120 })).status,
+    ).toBe(200);
+    await expect(
+      modules.db.track.findUnique({ where: { id: trackId } }),
+    ).resolves.toMatchObject({ status: "complete", durationMs: 320 });
+  });
+
+  it("does not accept a full recording once the session's files are purged", async () => {
+    const { sessionId, trackId, recordingToken } = await rebuiltTrack();
+    await modules.db.track.update({
+      where: { id: trackId },
+      data: { s3PurgedAt: new Date() },
+    });
+
+    const res = await presign(recordingToken, { sessionId, trackId, partNumber: 9999 });
+
+    expect(res.status).toBe(409);
+  });
+
+  it("reports a rebuilt track as rebuilt until the full recording arrives", async () => {
+    const { sessionId, trackId, recordingToken } = await rebuiltTrack();
+    await expect(sessionTrack(sessionId)).resolves.toMatchObject({
+      status: "complete",
+      partial: false,
+      rebuiltFromChunks: true,
+    });
+
+    await putPresignedBytes(
+      await urlOf(
+        await presign(recordingToken, { sessionId, trackId, partNumber: 9999 }),
+      ),
+      await makeTinyWebm(440),
+    );
+    await complete(recordingToken, { sessionId, trackId, durationMs: 120 });
+
+    await expect(sessionTrack(sessionId)).resolves.toMatchObject({
+      rebuiltFromChunks: false,
+    });
+  });
+});
