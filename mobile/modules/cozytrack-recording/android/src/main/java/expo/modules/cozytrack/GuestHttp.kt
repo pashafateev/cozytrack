@@ -21,13 +21,23 @@ import java.util.concurrent.TimeUnit
  * Native-only session cookies, scoped to one configured origin. No redirect
  * following, cookie headers on the JS bridge, or cookie-bearing S3 requests.
  */
-class GuestHttp(private val context: Context, private val files: RecordingFiles) {
+class GuestHttp(
+    private val context: Context,
+    private val files: RecordingFiles,
+    uploadStallMs: Long = 180_000
+) {
     @Volatile private var origin: HttpUrl? = null
     @Volatile private var authenticatedClient: OkHttpClient? = null
     private val anonymousClient = OkHttpClient.Builder()
         .followRedirects(false)
         .followSslRedirects(false)
-        .callTimeout(90, TimeUnit.SECONDS)
+        .build()
+    // No limit on the whole upload: a long take on a slow connection can need
+    // many minutes, and every retry starts over. Only a lack of progress fails it.
+    // Allow for megabytes still draining from the phone's own network buffers.
+    private val uploadClient = anonymousClient.newBuilder()
+        .writeTimeout(uploadStallMs, TimeUnit.MILLISECONDS)
+        .readTimeout(uploadStallMs, TimeUnit.MILLISECONDS)
         .build()
     private val anonymousApiClient = anonymousClient.newBuilder()
         .callTimeout(15, TimeUnit.SECONDS)
@@ -101,8 +111,8 @@ class GuestHttp(private val context: Context, private val files: RecordingFiles)
         val builder = Request.Builder().url(url)
             .put(recording.asRequestBody("audio/webm".toMediaType()))
         if (createOnly) builder.header("If-None-Match", "*")
-        // anonymousClient has neither an authenticator nor any session CookieJar.
-        anonymousClient.newCall(builder.build()).execute().use { response ->
+        // uploadClient has neither an authenticator nor any session CookieJar.
+        uploadClient.newCall(builder.build()).execute().use { response ->
             check(response.isSuccessful || (createOnly && response.code == 412)) {
                 "Recording PUT failed (HTTP ${response.code}); local files have been retained"
             }

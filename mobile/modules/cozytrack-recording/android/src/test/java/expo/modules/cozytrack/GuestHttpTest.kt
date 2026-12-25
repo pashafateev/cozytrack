@@ -5,8 +5,10 @@ import android.content.pm.ApplicationInfo
 import androidx.test.core.app.ApplicationProvider
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -91,6 +93,31 @@ class GuestHttpTest {
                 http.request(foreign.url("/api/auth/me").toString(), "GET", emptyMap(), null, "include")
             }
             assertEquals(0, foreign.requestCount)
+        }
+    }
+
+    private fun uploadWithStallLimit(response: MockResponse, bytes: Int) {
+        val id = UUID.randomUUID().toString()
+        File(files.directory(id), "recording.webm").writeBytes(ByteArray(bytes))
+        server.enqueue(response)
+        try {
+            GuestHttp(context, files, uploadStallMs = 1000).upload(id, server.url("/object").toString())
+        } finally {
+            files.remove(id)
+        }
+    }
+
+    @Test
+    fun `a slow upload may take as long as it needs while it makes progress`() {
+        val started = System.nanoTime()
+        uploadWithStallLimit(MockResponse().throttleBody(1_048_576, 300, TimeUnit.MILLISECONDS), 10 * 1_048_576)
+        assertTrue(System.nanoTime() - started > 2_000_000_000L)
+    }
+
+    @Test
+    fun `an upload that stops making progress fails`() {
+        assertThrows(java.io.IOException::class.java) {
+            uploadWithStallLimit(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE), 3)
         }
     }
 }
