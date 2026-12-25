@@ -17,6 +17,8 @@ import kotlinx.coroutines.withContext
 
 class CozytrackRecordingModule : Module() {
     private val networkQueue = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** One conversion at a time, apart from the queue that starts and stops capture. */
+    private val encodeQueue = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val files by lazy { RecordingFiles(requireNotNull(appContext.reactContext)) }
     private val recorder by lazy {
         SharedMicRecorder(files, { RoomService.isHolding }) { id, message ->
@@ -80,6 +82,7 @@ class CozytrackRecordingModule : Module() {
             withContext(Dispatchers.Main) { keepTimersRunning() }
         }
         AsyncFunction("releaseRoom") { releaseRoom() }
+        AsyncFunction("showSending") { RoomService.showSending(requireNotNull(appContext.reactContext)) }
         AsyncFunction("moveToBackground") { appContext.currentActivity?.moveTaskToBack(true) ?: false }
         Function("isRoomHeld") { RoomService.isHolding }
         AsyncFunction("startRecording") { id: String -> recorder.start(id) }
@@ -88,6 +91,7 @@ class CozytrackRecordingModule : Module() {
         AsyncFunction("recoverRecording") { id: String ->
             mapOf("durationMs" to recorder.recover(id))
         }
+        AsyncFunction("encodeRecording") { id: String -> recorder.encode(id) }.runOnQueue(encodeQueue)
         AsyncFunction("uploadRecording") { id: String, url: String ->
             check(!recorder.isActive(id)) { "Cannot upload a recording that is still capturing" }
             http.upload(id, url)

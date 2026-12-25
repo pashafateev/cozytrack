@@ -27,12 +27,14 @@ declare class RecordingModule extends NativeModule<{
   removeRecording(id: string): Promise<void>;
   holdRoom(): Promise<void>;
   releaseRoom(): Promise<void>;
+  showSending(): Promise<void>;
   moveToBackground(): Promise<boolean>;
   isRoomHeld(): boolean;
   startRecording(id: string): Promise<void>;
   interruptRecording(message: string): Promise<void>;
   stopRecording(): Promise<StoppedRecording>;
   recoverRecording(id: string): Promise<{ durationMs: number }>;
+  encodeRecording(id: string): Promise<void>;
   uploadRecording(id: string, url: string): Promise<void>;
 }
 
@@ -56,6 +58,7 @@ export const localRecorder: LocalRecorder = {
   start: (id) => nativeRecording.startRecording(id),
   stop: () => nativeRecording.stopRecording(),
   recover: (id) => nativeRecording.recoverRecording(id),
+  encode: (id) => nativeRecording.encodeRecording(id),
 };
 
 export const localRecordingStore: LocalRecordingStore = {

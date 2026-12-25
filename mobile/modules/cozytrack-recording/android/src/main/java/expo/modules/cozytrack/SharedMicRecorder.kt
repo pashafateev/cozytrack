@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicReference
 class SharedMicRecorder(
     private val files: RecordingFiles,
     private val isRoomHeld: () -> Boolean,
+    private val encodeFile: (File, File) -> Unit = { pcm, output -> OpusWebmEncoder().encode(pcm, output) },
     private val onError: (String, String) -> Unit
 ) {
     private val encoder = OpusWebmEncoder()
@@ -85,25 +86,44 @@ class SharedMicRecorder(
         }
         return try {
             mapOf("durationMs" to recover(capture.id), "interrupted" to false)
-        } catch (_: Throwable) {
+        } catch (failure: Throwable) {
             mapOf(
                 "durationMs" to capture.durationMs(),
                 "interrupted" to true,
-                "error" to "Encoding failed; local PCM is retained for explicit recovery"
+                "error" to (failure.message ?: "Local audio could not be read back; it is retained")
             )
         }
     }
 
-    @Synchronized
+    /** Checks and measures retained samples. Encoding is left to the upload. */
     fun recover(id: String): Long {
-        check(!isActive(id)) { "Cannot encode a recording that is still capturing" }
+        val durationMs = samplesMs(checkedSamples(id))
+        check(durationMs > 0) { "No captured microphone samples are available" }
+        return durationMs
+    }
+
+    /**
+     * Takes minutes for a long take, so it must hold no lock that start() or
+     * stop() needs. Callers run one at a time. The encoder commits its file by
+     * rename and retained samples never change, so an existing file is complete.
+     */
+    fun encode(id: String) {
+        val samples = checkedSamples(id)
+        val output = File(samples.parentFile, "recording.webm")
+        if (output.length() == 0L) encodeFile(samples, output)
+    }
+
+    private fun samplesMs(samples: File) = samples.length() / 2 * 1000L / OpusWebmEncoder.SAMPLE_RATE
+
+    private fun checkedSamples(id: String): File {
+        check(!isActive(id)) { "This recording is still capturing" }
         val directory = files.directory(id)
         val meta = JSONObject(files.readJson(File(directory, "capture.json")))
         check(meta.getInt("sampleRate") == OpusWebmEncoder.SAMPLE_RATE &&
             meta.getInt("channels") == 1 && meta.getInt("bitsPerSample") == 16) {
             "Retained recording has an unsupported PCM format"
         }
-        return encoder.encode(File(directory, "capture.pcm"), File(directory, "recording.webm"))
+        return File(directory, "capture.pcm")
     }
 
     @Synchronized
@@ -203,7 +223,7 @@ class SharedMicRecorder(
 
         fun interrupt(message: String) = fail(message)
 
-        fun durationMs() = File(directory, "capture.pcm").length() / 2 * 1000L / OpusWebmEncoder.SAMPLE_RATE
+        fun durationMs() = samplesMs(File(directory, "capture.pcm"))
 
         @Synchronized
         fun close() {

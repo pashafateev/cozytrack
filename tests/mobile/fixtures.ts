@@ -78,6 +78,7 @@ export function harness(initial: LocalRecording[] = []) {
       events.push("recorder:recover");
       return { durationMs: 900 };
     }),
+    encode: vi.fn(async (_id: string) => {}),
   };
   const sessionApi = {
     origin,

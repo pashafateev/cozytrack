@@ -122,10 +122,15 @@ export type RecorderStopResult = {
 export interface LocalRecorder {
   /** A rejected start must leave no live capture; any partial file is retained. */
   start(id: string): Promise<void>;
-  /** Resolves only once media is locally finalized/durable. */
+  /** Resolves once captured samples are durable. Must not wait for encoding. */
   stop(): Promise<RecorderStopResult>;
-  /** Finalizes a killed-process file by id; must not disturb another capture. */
+  /** Checks and measures a killed-process file by id, without encoding it. */
   recover(id: string): Promise<{ durationMs: number }>;
+  /**
+   * Builds the upload file from retained samples; returns at once if it exists.
+   * May take minutes, so it must not delay another capture's start or stop.
+   */
+  encode(id: string): Promise<void>;
 }
 
 /**
@@ -186,6 +191,8 @@ export type RecordingCoordinatorDeps = {
   recorder: LocalRecorder;
   store: LocalRecordingStore;
   uploadFile: UploadFile;
+  /** Share across visits: an upload can outlive the room session that began it. */
+  uploads?: Map<string, Promise<void>>;
   /** Must generate a fresh UUID for each capture attempt. */
   generateId(): string;
   onState?(state: CoordinatorState): void;

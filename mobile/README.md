@@ -143,6 +143,10 @@ not extend upload authorization indefinitely.
 - Converting to WebM starts only after stop and runs at about 4x real time on the
   Galaxy A15, so a 30 minute take reached the host about 8 minutes late. See
   [issue 230](https://github.com/pashafateev/cozytrack/issues/230).
+- The conversion does not hold up anything else: the host can start another take
+  meanwhile, and leaving the room turns the microphone off at once. After leaving,
+  a "Sending your recording" notification stays until the audio is sent. Closing
+  the app before then keeps the audio on the phone for a manual retry.
 - Server recovery can mark a quiet track failed before this client uploads its
   retained media. The server still accepts the full recording afterwards, unless
   the session's files were purged. The phone must be running against a server

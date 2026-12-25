@@ -50,7 +50,7 @@ function verified(track: UploadedTrack, recording: LocalRecording): boolean {
 export class RecordingCoordinator {
   private readonly deps: RecordingCoordinatorDeps;
   private localOperations: Promise<void> = Promise.resolve();
-  private readonly uploads = new Map<string, Promise<void>>();
+  private readonly uploads: Map<string, Promise<void>>;
   private readonly statuses = new Map<string, Promise<void>>();
   private readonly closedTakes = new Set<string>();
   private recovered = false;
@@ -66,6 +66,7 @@ export class RecordingCoordinator {
       throw new Error("A verified guest identity is required");
     }
     this.deps = { ...deps, guest: { ...deps.guest } };
+    this.uploads = deps.uploads ?? new Map();
   }
 
   getState(): CoordinatorState {
@@ -304,15 +305,29 @@ export class RecordingCoordinator {
     return this.stopLocal(false);
   }
 
-  private stopLocal(hostStopped: boolean): Promise<void> {
+  /**
+   * Like stop(), but resolves once the audio is safe on the phone, so leaving
+   * can release the microphone. The upload continues; its failure is reported
+   * through onError and the recording is retained.
+   */
+  async stopCapture(): Promise<void> {
+    const recording = await this.endCapture(false);
+    if (recording && !recording.interrupted) {
+      void this.retryUpload(recording.id).catch(() => { /* Already reported. */ });
+    }
+  }
+
+  private async stopLocal(hostStopped: boolean): Promise<void> {
+    const recording = await this.endCapture(hostStopped);
+    if (recording && !recording.interrupted) await this.retryUpload(recording.id);
+  }
+
+  private endCapture(hostStopped: boolean): Promise<LocalRecording | null> {
     this.stopRevision += 1;
-    const local = this.enqueue(async () => {
+    return this.observe(this.enqueue(async () => {
       if (hostStopped && this.active) this.closedTakes.add(this.active.identity.takeId);
       return this.finishCapture();
-    });
-    return this.observe(local).then(async (recording) => {
-      if (recording && !recording.interrupted) await this.retryUpload(recording.id);
-    });
+    }));
   }
 
   private async finishCapture(): Promise<LocalRecording | null> {
@@ -393,6 +408,9 @@ export class RecordingCoordinator {
       });
       await this.status(recording, "finalizing");
       if (!recording.finalUploaded) {
+        // Outside the local queue: this can take minutes, and the host may
+        // start another take. The upload link expires, so ask for it after.
+        await this.deps.recorder.encode(recording.id);
         const target = await this.deps.sessionApi.presignFinal(recording.identity);
         if (target.trackId !== recording.identity.trackId ||
           target.segmentId !== recording.identity.segmentId) throw new Error("Final upload identity mismatch");

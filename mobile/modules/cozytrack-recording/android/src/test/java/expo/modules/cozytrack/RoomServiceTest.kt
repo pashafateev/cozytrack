@@ -1,6 +1,7 @@
 package expo.modules.cozytrack
 
 import android.app.Notification
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
@@ -50,5 +51,21 @@ class RoomServiceTest {
             "android.permission.POST_NOTIFICATIONS",
             "android.permission.WAKE_LOCK",
         )))
+    }
+
+    @Test
+    fun `stops claiming the microphone is on once only sending remains`() {
+        val service = Robolectric.buildService(RoomService::class.java).create().startCommand(0, 1)
+        val manager = shadowOf(context.getSystemService(NotificationManager::class.java))
+        fun title() = manager.allNotifications.last().extras.getString(Notification.EXTRA_TITLE)
+        RoomService.showSending(context)
+        assertTrue(RoomService.isHolding)
+        assertEquals("Sending your recording", title())
+        RoomService.hold(context) // Rejoined before the upload finished.
+        assertEquals("Connected to the studio", title())
+        service.destroy()
+        context.getSystemService(NotificationManager::class.java).cancelAll()
+        RoomService.showSending(context)
+        assertEquals(0, manager.size())
     }
 }

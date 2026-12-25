@@ -119,6 +119,8 @@ minute except the 30 min one.
 | Host starts and stops while the screen is off | Not run | 10.0 s take uploaded before the phone was woken |
 | Back mid-take | Left the room, take ended | Take continued, 9.5 s |
 | Host starts a take while Recents is open | Not run | 8.9 s take, no disconnect |
+| Host starts a take while a 50 s one is converting | Not tried on the phone; the recorder was blocked, and a unit test reproduced it | Both arrived: 50.5 s and 6.0 s |
+| Leave mid-take, then lock | Not tried on the phone; the microphone stayed live until the upload ended | Left the room and microphone off within about 1 s; 42.7 s take sent with the screen off, then the service ended |
 | App swiped away mid-take | Not run | Microphone off, room left, audio retained as interrupted |
 
 The service alone was not enough. React Native runs JavaScript timers on screen
@@ -141,7 +143,7 @@ Device results are from one Galaxy A15 (Android 16) against a local studio.
 
 | Gate | Current status |
 |---|---|
-| Native debug build and native storage/cookie unit tests | Pass: debug build and 12 native unit tests. |
+| Native debug build and native storage/cookie unit tests | Pass: debug build and 16 native unit tests. |
 | Guest invite, cookie renewal/restart, initial presign, LiveKit token | Invite, sign-in, presign and room join pass. Cookie renewal over a long session not run. |
 | Native WebM/Opus accepted, downloaded, decoded, and multi-segment remuxed | Single-segment takes are accepted, downloaded and decoded. Multi-segment remux not run. |
 | 20–30 minute local recording with simultaneous LiveKit conversation | 30 min locked take has the right length and no gaps. Drift, and a two-way conversation for that long, not run. |
