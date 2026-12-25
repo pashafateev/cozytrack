@@ -1747,6 +1747,28 @@ describe("full recording arriving after a rebuild from chunks", () => {
     ).resolves.toMatchObject({ status: "complete", partial: false });
   });
 
+  it("completes a failed track despite a newer segment that never delivered audio", async () => {
+    const { sessionId, trackId } = await rebuiltTrack();
+    await addSecondSegment(sessionId, trackId);
+    await modules.db.trackSegment.update({
+      where: { trackId_segmentIndex: { trackId, segmentIndex: 1 } },
+      data: { status: "recording", durationMs: null },
+    });
+    await modules.db.track.update({
+      where: { id: trackId },
+      data: { status: "failed" },
+    });
+    const full = await storeFullRecording(sessionId, trackId);
+
+    const res = await completeAsHost({ sessionId, trackId, durationMs: 120 });
+
+    expect(res.status).toBe(200);
+    await expect(stored(sessionId, trackId)).resolves.toEqual(full);
+    await expect(
+      modules.db.track.findUnique({ where: { id: trackId } }),
+    ).resolves.toMatchObject({ status: "complete" });
+  });
+
   it("lets a track's own guest and the host start on it again", async () => {
     const sessionId = await createSession("Start again");
     const trackId = `track-${randomUUID()}`;
