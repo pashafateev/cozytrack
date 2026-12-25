@@ -90,8 +90,7 @@ Recording audio does not need to pass through the app server. The server authori
 
 The separate [mobile prototype](mobile/README.md) targets Android guests joining
 an existing desktop-hosted studio. It is **not production mobile recording
-support**: native/device acceptance is pending, and delayed final-only uploads
-have a documented server recovery compatibility blocker. See the
+support**: it is a pilot, tested on one Galaxy A15. See the
 [OpenSpec evidence](openspec/changes/add-mobile-guest-client/evidence.md) before
 building or testing it. The browser studio and host workflow are unchanged.
 
