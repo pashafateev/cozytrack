@@ -1281,4 +1281,127 @@ describe("full recording arriving after a rebuild from chunks", () => {
       rebuiltFromChunks: false,
     });
   });
+
+  /** A second segment that was rebuilt too, with its full recording uploaded. */
+  async function addRebuiltSecondSegment(sessionId: string, trackId: string) {
+    await addSecondSegment(sessionId, trackId, SHORT);
+    const segment = await modules.db.trackSegment.update({
+      where: { trackId_segmentIndex: { trackId, segmentIndex: 1 } },
+      data: { recoveredFromChunks: true },
+    });
+    await modules.s3.putObjectBytes(
+      modules.s3.trackSegmentFullRecordingKey(sessionId, trackId, segment.id),
+      new Uint8Array(await makeTinyWebm(660)),
+    );
+    return segment.id;
+  }
+
+  async function completeAsHost(body: Record<string, unknown>) {
+    return modules.completeUpload(
+      postJson("/api/upload/complete", body, await hostHeaders()),
+    );
+  }
+
+  it("does not let an older rebuild overwrite a full recording that arrived meanwhile", async () => {
+    const { sessionId, trackId } = await rebuiltTrack();
+    // Readable audio for the first segment, so the two can really be joined.
+    await modules.s3.putObjectBytes(
+      modules.s3.trackSegmentSourceRecordingKey(sessionId, trackId, trackId),
+      new Uint8Array(await makeTinyWebm(440)),
+    );
+    const secondId = await addRebuiltSecondSegment(sessionId, trackId);
+    const { materializeTrack } = await import("@/lib/track-materialization");
+    const sources: string[][] = [];
+
+    const result = await materializeTrack(trackId, {
+      remuxSegments: async ({ sourceKeys, outputKey }) => {
+        sources.push(sourceKeys);
+        if (sources.length === 1) {
+          // The second segment's full recording is received and applied while
+          // this older rebuild, which read its segments before, still runs.
+          const res = await completeAsHost({
+            sessionId,
+            trackId,
+            segmentId: secondId,
+            durationMs: 300,
+          });
+          expect(res.status).toBe(200);
+        }
+        await modules.s3.putObjectBytes(
+          outputKey,
+          new Uint8Array([sources.length]),
+        );
+      },
+    });
+
+    expect(result.status).toBe("complete");
+    expect(sources).toHaveLength(2);
+    expect(sources[1]).toContain(
+      modules.s3.trackSegmentFullRecordingKey(sessionId, trackId, secondId),
+    );
+    await expect(stored(sessionId, trackId)).resolves.toEqual(new Uint8Array([2]));
+  });
+
+  it("stays retryable when rebuilding an unfinished partial track fails", async () => {
+    const { sessionId, trackId } = await rebuiltTrack();
+    const secondId = await addRebuiltSecondSegment(sessionId, trackId);
+    const take = await modules.db.recordingTake.create({
+      data: {
+        sessionId,
+        startedAt: new Date(),
+        stoppedAt: new Date(),
+        status: "stopped",
+      },
+    });
+    await modules.db.track.update({
+      where: { id: trackId },
+      data: { status: "failed", partial: true, takeId: take.id },
+    });
+
+    // The first segment's stored bytes are not readable audio, so joining fails.
+    const res = await completeAsHost({
+      sessionId,
+      trackId,
+      segmentId: secondId,
+      durationMs: 300,
+    });
+
+    expect(res.status).toBe(500);
+    await expect(
+      modules.db.trackSegment.findUnique({ where: { id: secondId } }),
+    ).resolves.toMatchObject({ recoveredFromChunks: true });
+  });
+
+  it("stays retryable when recording the change after finalize fails", async () => {
+    const { sessionId, trackId } = await rebuiltTrack();
+    await modules.db.session.update({
+      where: { id: sessionId },
+      data: { status: "ready", finalizedAt: new Date() },
+    });
+    await modules.s3.putObjectBytes(
+      modules.s3.trackSegmentFullRecordingKey(sessionId, trackId, trackId),
+      new Uint8Array(await makeTinyWebm(440)),
+    );
+    const body = { sessionId, trackId, durationMs: 120 };
+
+    await modules.db.$executeRawUnsafe(
+      `ALTER TABLE "Track" ADD CONSTRAINT "test_reject_replaced" CHECK (id <> '${trackId}' OR "replacedAfterFinalizeAt" IS NULL)`,
+    );
+    try {
+      expect((await completeAsHost(body)).status).toBe(500);
+    } finally {
+      await modules.db.$executeRawUnsafe(
+        `ALTER TABLE "Track" DROP CONSTRAINT "test_reject_replaced"`,
+      );
+    }
+    await expect(
+      modules.db.trackSegment.findUnique({ where: { id: trackId } }),
+    ).resolves.toMatchObject({ recoveredFromChunks: true });
+
+    expect((await completeAsHost(body)).status).toBe(200);
+    const track = await modules.db.track.findUniqueOrThrow({
+      where: { id: trackId },
+    });
+    expect(track.replacedAfterFinalizeAt).not.toBeNull();
+  });
 });
