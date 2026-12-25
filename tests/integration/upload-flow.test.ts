@@ -1194,12 +1194,12 @@ describe("full recording arriving after a rebuild from chunks", () => {
   it("keeps the track usable and unconfirmed when rebuilding it fails", async () => {
     const { sessionId, trackId, recordingToken } = await rebuiltTrack();
     await addSecondSegment(sessionId, trackId, new Uint8Array(await makeTinyWebm(660)));
-    // Unreadable as audio, so joining the two segments fails.
+    // Pass the initial WebM header check but fail when ffmpeg joins the segments.
     await putPresignedBytes(
       await urlOf(
         await presign(recordingToken, { sessionId, trackId, partNumber: 9999 }),
       ),
-      new Uint8Array([9]),
+      new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 9]),
     );
 
     const failed = await complete(recordingToken, { sessionId, trackId, durationMs: 120 });
@@ -1530,6 +1530,42 @@ describe("full recording arriving after a rebuild from chunks", () => {
     );
 
     expect(res.status).toBe(403);
+  });
+
+  it.each(["header", "tail"])("keeps the rebuilt audio when the late file lacks its %s", async (missing) => {
+    const sessionId = await createSession();
+    const { recordingToken, trackId, url } = await startUpload(sessionId);
+    const full = new Uint8Array(await makeTinyWebm(440));
+    const rebuilt = full.slice(0, full.length - 50);
+    await putPresignedBytes(url, rebuilt);
+    expect((await modules.recoverTrack(trackId)).status).toBe("complete");
+    await modules.db.session.update({
+      where: { id: sessionId },
+      data: { status: "ready", finalizedAt: new Date() },
+    });
+
+    const request = { sessionId, trackId, partNumber: 9999 };
+    const bad = missing === "header" ? full.slice(4) : rebuilt.slice(0, -100);
+    await putPresignedBytes(await urlOf(await presign(recordingToken, request)), bad);
+    const body = { sessionId, trackId, durationMs: 120 };
+    expect((await complete(recordingToken, body)).status).toBe(409);
+    await expect(stored(sessionId, trackId)).resolves.toEqual(rebuilt);
+    await expect(sessionTrack(sessionId)).resolves.toMatchObject({
+      rebuiltFromChunks: true,
+      replacedAfterFinalizeAt: null,
+    });
+
+    const listed = await modules.s3.s3.send(new ListObjectsV2Command({
+      Bucket: requiredEnv("S3_BUCKET_NAME"),
+      Prefix: `sessions/${sessionId}/tracks/${trackId}/segments/${trackId}/rejected-`,
+    }));
+    expect(listed.Contents).toHaveLength(1);
+    await expect(modules.s3.getObjectBytes(listed.Contents![0].Key!)).resolves.toEqual(bad);
+
+    // A fresh recorder PUT must work without an administrator replacing the object.
+    await putPresignedBytes(await urlOf(await presign(recordingToken, request)), full);
+    expect((await complete(recordingToken, body)).status).toBe(200);
+    await expect(stored(sessionId, trackId)).resolves.toEqual(full);
   });
 
   it("refuses an empty full recording and lets the recorder try again", async () => {

@@ -36,6 +36,8 @@ export interface RecordingBackupManifest {
   persistentStorage: boolean | null;
   recordingToken?: string;
   durationMs?: number;
+  // Size of the recorder's final blob. Absent on older and interrupted takes.
+  recordingBytes?: number;
   lastError?: string;
   chunks: RecordingBackupChunkManifest[];
 }
@@ -546,9 +548,11 @@ export class RecordingBackupStore {
   async markBackupAvailable(
     id: string,
     durationMs?: number,
+    recordingBytes?: number,
   ): Promise<RecordingBackupManifest> {
     return await this.mutateManifest(id, (manifest) => {
       manifest.durationMs = durationMs;
+      if (recordingBytes !== undefined) manifest.recordingBytes = recordingBytes;
       if (manifest.state !== "failed") {
         manifest.state = "available";
       }

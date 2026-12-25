@@ -1,6 +1,7 @@
 import {
   S3Client,
   PutObjectCommand,
+  CopyObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
   ListObjectsV2Command,
@@ -278,22 +279,43 @@ export async function trackSegmentFullRecordingState(
   sessionId: string,
   trackId: string,
   segmentId: string
-): Promise<"missing" | "empty" | "stored"> {
-  const head = await headObject(
-    trackSegmentFullRecordingKey(sessionId, trackId, segmentId)
-  );
+): Promise<"missing" | "invalid" | "stored"> {
+  const key = trackSegmentFullRecordingKey(sessionId, trackId, segmentId);
+  const head = await headObject(key);
   if (!head) return "missing";
-  return head.size === 0 ? "empty" : "stored";
+  if (head.size === 0) return "invalid";
+
+  // The full WebM is the concatenation of the recorder's original chunks.
+  // It needs the EBML header and cannot be smaller than the subset received
+  // for THIS segment. The logical track can contain other segments as well.
+  const { bytes } = await getObjectRange(key, 0, 3);
+  if (bytes.length !== 4 || Buffer.from(bytes).readUInt32BE() !== 0x1a45dfa3) {
+    return "invalid";
+  }
+  const parts = await listTrackSegmentChunkParts(sessionId, trackId, segmentId);
+  const knownBytes = parts.reduce((sum, part) => sum + part.size, 0);
+  return head.size !== undefined && head.size < knownBytes ? "invalid" : "stored";
 }
 
-export async function deleteTrackSegmentFullRecording(
+// Called under the session lock after a second validation. Keep any nonempty
+// fragment for manual recovery under the session's normal purge prefix. If
+// the copy fails, leave the create-only object in place.
+export async function retireInvalidFullRecording(
   sessionId: string,
   trackId: string,
   segmentId: string
 ): Promise<void> {
-  await deleteObjects([
-    trackSegmentFullRecordingKey(sessionId, trackId, segmentId),
-  ]);
+  const key = trackSegmentFullRecordingKey(sessionId, trackId, segmentId);
+  const head = await headObject(key);
+  if (!head) return;
+  if (head.size !== 0) {
+    await s3.send(new CopyObjectCommand({
+      Bucket: bucket,
+      CopySource: [bucket, ...key.split("/")].map(encodeURIComponent).join("/"),
+      Key: key.replace(/full-recording\.webm$/, `rejected-${crypto.randomUUID()}.webm`),
+    }));
+  }
+  await deleteObjects([key]);
 }
 
 export async function getObjectBytes(key: string): Promise<Uint8Array> {

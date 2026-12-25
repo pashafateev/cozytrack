@@ -11,7 +11,7 @@ import {
 } from "@/lib/auth";
 import { db } from "@/lib/db";
 import {
-  deleteTrackSegmentFullRecording,
+  retireInvalidFullRecording,
   getObjectBytes,
   putObjectBytes,
   trackSegmentFullRecordingState,
@@ -49,7 +49,7 @@ export async function mayReplaceRebuiltFile(
 }
 
 /**
- * Whether there is a full recording to use. An empty one is removed, since its
+ * Whether there is a full recording to use. Set an invalid one aside since its
  * create-only key would otherwise refuse every later upload. The lock and the
  * second look keep two requests from removing a good upload that followed.
  */
@@ -61,11 +61,17 @@ export async function hasFullRecording(
   const state = () =>
     trackSegmentFullRecordingState(sessionId, trackId, segmentId);
   const first = await state();
-  if (first !== "empty") return first === "stored";
-  return await withSessionLock(sessionId, async () => {
+  if (first !== "invalid") return first === "stored";
+  return await withSessionLock(sessionId, async (tx) => {
     const current = await state();
-    if (current === "empty") {
-      await deleteTrackSegmentFullRecording(sessionId, trackId, segmentId);
+    if (current === "invalid") {
+      const segment = await tx.trackSegment.findUniqueOrThrow({
+        where: { id: segmentId },
+        select: { recoveredFromChunks: true, fullRecordingReceivedAt: true },
+      });
+      if (segment.recoveredFromChunks && !segment.fullRecordingReceivedAt) {
+        await retireInvalidFullRecording(sessionId, trackId, segmentId);
+      }
     }
     return current === "stored";
   });
