@@ -5,6 +5,7 @@ import { withSessionLock } from "@/lib/session-lock";
 import { UploadRouteDiagnostics } from "@/lib/upload-diagnostics-server";
 import {
   trackRecordingKey,
+  trackSegmentFullRecordingKey,
   trackSegmentPartKey,
   trackSegmentPrefix,
   trackSegmentRecordingKey,
@@ -311,6 +312,7 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     let recordingToken: string | undefined;
     let logicalTrackId = trackId;
     let segmentId = cleanNonEmptyString(body?.segmentId) ?? trackId;
+    let replacesRebuiltFile = false;
     if (isRecordingStart) {
       // Starting a recording still requires normal host/guest auth. The
       // returned recording token is scoped to this session+track so later
@@ -475,7 +477,7 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       // any writable URL is issued.
       const existingTrack = await db.track.findUnique({
         where: { id: trackId },
-        select: { sessionId: true, status: true },
+        select: { sessionId: true, status: true, s3PurgedAt: true },
       });
       if (!existingTrack) {
         return NextResponse.json({ error: "Track not found" }, { status: 404 });
@@ -486,7 +488,7 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       diagnostics.trackStatus = existingTrack.status;
       const existingSegment = await db.trackSegment.findUnique({
         where: { id: segmentId },
-        select: { trackId: true, status: true },
+        select: { trackId: true, status: true, recoveredFromChunks: true },
       });
       if (!existingSegment) {
         return NextResponse.json(
@@ -497,9 +499,19 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       if (existingSegment.trackId !== trackId) {
         return NextResponse.json({ error: "forbidden" }, { status: 403 });
       }
+      // The stored file was rebuilt from chunk parts and may stop short, so
+      // the recorder's own full recording is still wanted. It goes to its own
+      // create-only key; /complete then switches the track over to it. Once
+      // that has happened the marker is gone and this no longer applies.
+      replacesRebuiltFile =
+        partNumber === 9999 &&
+        existingSegment.recoveredFromChunks &&
+        existingSegment.status !== "failed" &&
+        !existingTrack.s3PurgedAt;
       if (
-        !UPLOADABLE_STATUSES.has(existingTrack.status) ||
-        !UPLOADABLE_STATUSES.has(existingSegment.status)
+        !replacesRebuiltFile &&
+        (!UPLOADABLE_STATUSES.has(existingTrack.status) ||
+          !UPLOADABLE_STATUSES.has(existingSegment.status))
       ) {
         return NextResponse.json(
           {
@@ -511,8 +523,9 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       }
     }
 
-    const key =
-      partNumber === 9999
+    const key = replacesRebuiltFile
+      ? trackSegmentFullRecordingKey(sessionId, logicalTrackId, segmentId)
+      : partNumber === 9999
         ? trackSegmentRecordingKey(sessionId, logicalTrackId, segmentId)
         : trackSegmentPartKey(sessionId, logicalTrackId, segmentId, partNumber);
     const url = await getPresignedPutUrl(key, {

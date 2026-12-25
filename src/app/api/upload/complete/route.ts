@@ -1,12 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { deleteTrackSegmentChunks } from "@/lib/s3";
+import {
+  deleteTrackSegmentChunks,
+  trackSegmentFullRecordingExists,
+  trackSegmentFullRecordingKey,
+} from "@/lib/s3";
 import { resolvePrincipal, verifyRecordingUploadToken } from "@/lib/auth";
 import { materializeTrack } from "@/lib/track-materialization";
 import { recoverInterruptedTrackSegments } from "@/lib/recovery";
 import { UploadRouteDiagnostics } from "@/lib/upload-diagnostics-server";
 import { sanitizeCaptureStats } from "@/lib/capture-stats";
-import { measureSegmentRecording } from "@/lib/recording-media";
+import {
+  measureRecordingFile,
+  measureSegmentRecording,
+} from "@/lib/recording-media";
+import {
+  finishFullRecording,
+  receiveFullRecording,
+} from "@/lib/late-full-recording";
 
 export async function POST(req: NextRequest) {
   const diagnostics = new UploadRouteDiagnostics("complete");
@@ -187,10 +198,10 @@ const MEDIA_MEASUREMENT_TIMEOUT_MS = 8_000;
  * time budget, leaves the fields unset and must not affect the completion.
  */
 async function measureMedia(
-  sessionId: string,
-  trackId: string,
   segmentId: string,
-  recorderUserAgent: string | null,
+  measure: (
+    signal: AbortSignal,
+  ) => Promise<{ encodedMediaDurationMs: number | null; encoderFamily: string | null }>,
 ): Promise<Measured> {
   const budget = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -198,9 +209,7 @@ async function measureMedia(
     // Raced as well as cancelled: the signal stops cooperative work, the race
     // returns control even if a read ignores it.
     const measured = await Promise.race([
-      measureSegmentRecording(sessionId, trackId, segmentId, recorderUserAgent, {
-        signal: budget.signal,
-      }),
+      measure(budget.signal),
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
           const error = new Error(
@@ -307,37 +316,64 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     // Recorder-side measurements (issue #142). Absent on recovery
     // completions, which did not record the segment themselves.
     const captureStats = sanitizeCaptureStats(body?.captureStats);
-    if (existingSegment.status === "complete") {
+    const recorderUserAgent = captureStats?.recorderUserAgent ?? null;
+    const measureStoredSegment = () =>
+      measureMedia(segmentId, (signal) =>
+        measureSegmentRecording(sessionId, trackId, segmentId, recorderUserAgent, {
+          signal,
+        }),
+      );
+    let fullRecordingReceived = false;
+    if (existingSegment.recoveredFromChunks) {
+      // Recovery rebuilt this segment from chunk parts, so completing it needs
+      // the recorder's full recording, uploaded to its own key. A recorder
+      // whose upload was refused because the rebuilt file was in the way
+      // (412) also gets here; confirming that would let it delete the only
+      // full copy.
+      await fillFigures(segmentId, durationMs, captureStats, {});
+      if (
+        existingTrack.s3PurgedAt ||
+        !(await trackSegmentFullRecordingExists(sessionId, trackId, segmentId))
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              "The full recording has not been received. Request a new upload URL and upload it again.",
+          },
+          { status: 409 },
+        );
+      }
+      const measured = await measureMedia(segmentId, (signal) =>
+        measureRecordingFile(
+          trackSegmentFullRecordingKey(sessionId, trackId, segmentId),
+          recorderUserAgent,
+          { signal },
+        ),
+      );
+      await receiveFullRecording(sessionId, trackId, segmentId, {
+        durationMs: typeof durationMs === "number" ? durationMs : null,
+        ...(captureStats ?? {}),
+        ...measured,
+      });
+      fullRecordingReceived = true;
+    } else if (existingSegment.status === "complete") {
       // Possibly completed by recovery before this request arrived. If the
-      // row carries no figures yet and recovery did not rebuild the audio,
-      // the stored file is still the browser's upload: measure it, so the
-      // late report is kept whole. (A row that already has figures is a
-      // retry, and is neither measured nor touched.)
+      // row carries no figures yet, the stored file is still the browser's
+      // upload (a rebuilt one was handled above): measure it, so the late
+      // report is kept whole. (A row that already has figures is a retry, and
+      // is neither measured nor touched.)
       const untouched = Object.keys(RECORDER_FIGURES_ALL_EMPTY).every(
         (field) =>
           (existingSegment as Record<string, unknown>)[field] === null ||
           (existingSegment as Record<string, unknown>)[field] === undefined,
       );
-      const measured =
-        untouched && !existingSegment.recoveredFromChunks
-          ? await measureMedia(
-              sessionId,
-              trackId,
-              segmentId,
-              captureStats?.recorderUserAgent ?? null,
-            )
-          : {};
+      const measured = untouched ? await measureStoredSegment() : {};
       await fillFigures(segmentId, durationMs, captureStats, measured);
     } else {
       // Measured before the segment is published as complete: from then on a
       // concurrent completion may materialize the logical track over the
       // default segment's key.
-      const measured = await measureMedia(
-        sessionId,
-        trackId,
-        segmentId,
-        captureStats?.recorderUserAgent ?? null,
-      );
+      const measured = await measureStoredSegment();
       // The status was read before the storage reads above, so the update is
       // conditional: a segment that recovery failed, or that was completed
       // meanwhile, is not overwritten.
@@ -387,6 +423,7 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     const latestSegmentComplete = latestSegment.status === "complete";
     let recoveredPartial = false;
     let recoveredStoppedTake = false;
+    let segmentAudioMissing = false;
 
     if (
       latestSegmentComplete &&
@@ -411,7 +448,7 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     // segment of a stopped take must still retry interrupted sibling recovery.
     // A previous attempt can fail after the replacement segment completed but
     // before invalidating/rematerializing the stale logical artifact.
-    if (alreadyComplete && !recoveredStoppedTake) {
+    if (alreadyComplete && !recoveredStoppedTake && !fullRecordingReceived) {
       diagnostics.outcome = "already_exists";
       // A late completion may just have given a segment its duration. The
       // track's total is otherwise only recomputed by materialization, which
@@ -425,13 +462,31 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     }
 
     let track;
-    if (latestSegmentComplete) {
+    if (fullRecordingReceived && existingTrack.status === "complete") {
+      // The track stays complete and downloadable with its rebuilt audio until
+      // the new file replaces it. Materialize it the way recovery did: a newer
+      // segment that never delivered any audio must not hold it back.
+      const materialized = await materializeTrack(trackId, {
+        partial: recoveredPartial,
+        allowIncompleteLatest: true,
+        skipMissingSegments: true,
+      });
+      diagnostics.materialized(materialized.status);
+      if (materialized.status !== "complete") {
+        throw new Error(`Late full recording not applied: ${materialized.status}`);
+      }
+      segmentAudioMissing = materialized.segmentCount < segments.length;
+      track = await db.track.findUnique({ where: { id: trackId } });
+    } else if (latestSegmentComplete) {
       if (recoveredPartial) {
         const materialized = await materializeTrack(trackId, { partial: true });
         diagnostics.materialized(materialized.status);
       } else {
         const materialized = await materializeTrack(trackId);
         diagnostics.materialized(materialized.status);
+        if (fullRecordingReceived && materialized.status === "failed") {
+          throw new Error("Late full recording not applied: failed");
+        }
       }
       track = await db.track.findUnique({ where: { id: trackId } });
     } else {
@@ -444,6 +499,13 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         data: { status: "uploading" },
       });
       track = await db.track.findUnique({ where: { id: trackId } });
+    }
+    if (fullRecordingReceived) {
+      // Only now is the segment no longer a rebuilt one. If anything above
+      // failed, the marker is still set, so the recorder can simply retry.
+      track = await finishFullRecording(trackId, segmentId, {
+        segmentAudioMissing,
+      });
     }
     diagnostics.trackStatus = track?.status;
 

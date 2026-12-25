@@ -127,6 +127,19 @@ export function trackSegmentSourceRecordingKey(
   return trackSegmentRecordingKey(sessionId, trackId, segmentId);
 }
 
+/**
+ * Where a recorder's full recording goes when recovery has already rebuilt
+ * the segment from chunk parts. Separate from the rebuilt file, so a
+ * create-only upload is not blocked by it and neither file is overwritten.
+ */
+export function trackSegmentFullRecordingKey(
+  sessionId: string,
+  trackId: string,
+  segmentId: string
+): string {
+  return `sessions/${sessionId}/tracks/${trackId}/segments/${segmentId}/full-recording.webm`;
+}
+
 export function sessionPrefix(sessionId: string): string {
   return `sessions/${sessionId}/`;
 }
@@ -252,6 +265,16 @@ export async function trackSegmentSourceRecordingExists(
 ): Promise<boolean> {
   return objectExists(
     trackSegmentSourceRecordingKey(sessionId, trackId, segmentId)
+  );
+}
+
+export async function trackSegmentFullRecordingExists(
+  sessionId: string,
+  trackId: string,
+  segmentId: string
+): Promise<boolean> {
+  return objectExists(
+    trackSegmentFullRecordingKey(sessionId, trackId, segmentId)
   );
 }
 

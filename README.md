@@ -284,6 +284,14 @@ track also carries `segmentCount` and `segments`, one entry per recorder run
 | `recorderUserAgent` | browser | User agent of the recording browser. |
 | `encoderFamily` | server | `chrome`, `webkit`, `firefox` or `ffmpeg`, from the file's muxer tag, else the user agent. |
 
+Three track fields say how far its audio can be trusted to be whole:
+
+| Field | Meaning |
+| --- | --- |
+| `partial` | `true` when audio is known to be missing. |
+| `rebuiltFromChunks` | `true` while any segment's audio is a rebuild from uploaded pieces. It may stop early: the server knows which pieces arrived, not how many there were. Turns `false` if the recorder's full recording arrives later and replaces it. |
+| `replacedAfterFinalizeAt` | Set when such a full recording arrived after the session was finalized. A copy ingested before this time holds the shorter audio and should be ingested again. |
+
 Cozytrack only measures; it never resamples or edits source media. To correct
 a drifting track downstream, stretch it by `1 / (1 + driftPpm / 1e6)`, and
 only when `driftPpm` is large against `driftStdErrPpm`. For a further check

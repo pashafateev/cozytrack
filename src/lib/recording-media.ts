@@ -203,7 +203,25 @@ export async function measureSegmentRecording(
     throw error;
   }
   if (!timeline) return NOT_MEASURED;
+  return { ...describeTimeline(timeline, recorderUserAgent), measuredFrom };
+}
 
+/** Measures one stored recording file at a known, immutable key. */
+export async function measureRecordingFile(
+  key: string,
+  recorderUserAgent: string | null,
+  deps: MeasureStoredWebmDeps = {},
+): Promise<Omit<MeasuredRecording, "measuredFrom">> {
+  const timeline = await measureStoredWebm(key, deps);
+  return timeline
+    ? describeTimeline(timeline, recorderUserAgent)
+    : { encodedMediaDurationMs: null, encoderFamily: null };
+}
+
+function describeTimeline(
+  timeline: WebmTimeline,
+  recorderUserAgent: string | null,
+): Omit<MeasuredRecording, "measuredFrom"> {
   const durationMs = timeline.mediaEndMs! - (timeline.firstPacketPtsMs ?? 0);
   return {
     encodedMediaDurationMs:
@@ -211,6 +229,5 @@ export async function measureSegmentRecording(
         ? Math.round(durationMs)
         : null,
     encoderFamily: encoderFamily(timeline, recorderUserAgent),
-    measuredFrom,
   };
 }

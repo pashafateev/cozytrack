@@ -9,6 +9,7 @@ import {
   getObjectBytes,
   putObjectBytes,
   trackRecordingKey,
+  trackSegmentFullRecordingKey,
   trackSegmentRecordingExists,
   trackSegmentRecordingKey,
   trackSegmentSourceRecordingExists,
@@ -22,6 +23,8 @@ type CompletedSegment = {
   segmentIndex: number;
   status: string;
   durationMs: number | null;
+  // The recorder's full recording replaced a version rebuilt from chunks.
+  fullRecordingReceivedAt: Date | null;
 };
 
 export type MaterializationStatus =
@@ -62,6 +65,10 @@ async function segmentRecordingKeys(
 ): Promise<string[]> {
   const keys: string[] = [];
   for (const segment of segments) {
+    if (segment.fullRecordingReceivedAt) {
+      keys.push(trackSegmentFullRecordingKey(sessionId, trackId, segment.id));
+      continue;
+    }
     if (segment.id !== trackId) {
       keys.push(trackSegmentRecordingKey(sessionId, trackId, segment.id));
       continue;
@@ -225,6 +232,7 @@ export async function materializeTrack(
       status: true,
       durationMs: true,
       segmentIndex: true,
+      fullRecordingReceivedAt: true,
     },
   });
 
@@ -257,7 +265,8 @@ export async function materializeTrack(
     const existingSegments: CompletedSegment[] = [];
     for (const segment of completedSegments) {
       if (
-        await trackSegmentRecordingExists(track.sessionId, trackId, segment.id)
+        segment.fullRecordingReceivedAt ||
+        (await trackSegmentRecordingExists(track.sessionId, trackId, segment.id))
       ) {
         existingSegments.push(segment);
       } else {
@@ -279,12 +288,11 @@ export async function materializeTrack(
   let sourceKeys: string[] = [];
   try {
     if (sourceSegments.length === 1) {
+      const [segment] = sourceSegments;
       sourceKeys = [
-        trackSegmentRecordingKey(
-          track.sessionId,
-          trackId,
-          sourceSegments[0]!.id,
-        ),
+        segment!.fullRecordingReceivedAt
+          ? trackSegmentFullRecordingKey(track.sessionId, trackId, segment!.id)
+          : trackSegmentRecordingKey(track.sessionId, trackId, segment!.id),
       ];
     } else {
       const readObjectBytes = deps.readObjectBytes ?? getObjectBytes;
@@ -309,6 +317,7 @@ export async function materializeTrack(
       // (phantom-complete). The multi-segment path self-checks: a missing
       // source makes the remux read throw into the failure handler.
       if (
+        !sourceSegments[0]!.fullRecordingReceivedAt &&
         !(await trackSegmentRecordingExists(
           track.sessionId,
           trackId,

@@ -84,6 +84,10 @@ model Track {
   // including missing chunk numbers or an interrupted segment left recoverable
   // because it exceeded the automatic stitch cap. See issue #56.
   partial          Boolean        @default(false)
+  // Set when a late full recording changed this track's audio after its
+  // session was finalized: anything ingested before then holds the older,
+  // rebuilt version. See issue #226.
+  replacedAfterFinalizeAt DateTime?
   createdAt        DateTime       @default(now())
   updatedAt        DateTime       @updatedAt
   segments         TrackSegment[]
@@ -107,6 +111,10 @@ model TrackSegment {
   // uploaded and may have gaps. Recovery sets it before it writes the
   // stitched file: anything able to read that file can already see this.
   recoveredFromChunks  Boolean   @default(false)
+  // Set when the recorder's own full recording arrived after such a rebuild.
+  // From then on that upload, stored under its own key, is this segment's
+  // audio; the rebuilt file is kept but no longer used. See issue #226.
+  fullRecordingReceivedAt DateTime?
   // Capture and drift measurements (issue #142). Measurement only: source
   // media is never resampled or altered here. All null when not measured,
   // e.g. for a segment completed by server-side recovery.
