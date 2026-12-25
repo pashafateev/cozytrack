@@ -290,4 +290,20 @@ describe("saved session track completeness", () => {
     expect(screen.queryByText("may be incomplete")).toBeNull();
     expect(screen.queryByText(/import it again/i)).toBeNull();
   });
+
+  it("adds no missing-audio note to an ordinary finished track", async () => {
+    render(React.createElement(SessionDetailPage));
+
+    expect(await screen.findByText("complete")).toBeTruthy();
+    expect(screen.queryByText(/never reached the server|may be missing/i)).toBeNull();
+  });
+
+  it("says audio is missing from a partial track that was not rebuilt", async () => {
+    fetchMock.mockResolvedValue(response(sessionWithTrack({ partial: true })));
+    render(React.createElement(SessionDetailPage));
+
+    expect(await screen.findByText("may be incomplete")).toBeTruthy();
+    expect(screen.getByText(/never reached the server/i)).toBeTruthy();
+    expect(screen.queryByText(/press Retry upload/i)).toBeNull();
+  });
 });
