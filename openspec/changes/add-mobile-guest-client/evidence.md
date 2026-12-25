@@ -112,6 +112,7 @@ Local studio over Wi-Fi, automated host, debug build, all takes under a minute.
 | Case | Before | After |
 |---|---|---|
 | Lock for ~16 s mid-take | First 11.8 s stranded on the phone, locked part never recorded, host got the last 15.0 s marked complete | One 42.3 s take, no silence |
+| Lock for 30 min mid-take, reported to Android as unplugged, deep Doze forced from 8 min | Not run | One 1800.9 s take for 1801 s of wall clock, no silence below -85 dB, no room drop; **494 s from host stop to complete** |
 | Host starts and stops while the screen is off | Not run | 10.0 s take uploaded before the phone was woken |
 | Back mid-take | Left the room, take ended | Take continued, 9.5 s |
 | Host starts a take while Recents is open | Not run | 8.9 s take, no disconnect |
@@ -123,7 +124,11 @@ frames, and Android sent none to the hidden app (about 90 per second on screen,
 the room. `RoomFrames.kt` supplies a clock tick instead; the app's 5 s recording
 check then ran at its normal rate in every state.
 
-Still open: a long locked take, battery savers, a phone call, other devices.
+The 494 s is preparation on the phone: the upload itself took under 2 s on the
+local network. Encoding runs at about 4x real time with the screen on or off
+(20 s take: about 5 s, screen on), and only starts after the take stops.
+
+Still open: that delay, the battery saver setting, a phone call, other devices.
 
 ## Remaining acceptance matrix
 
@@ -140,7 +145,7 @@ the server recovery contract are ready.
 | Network loss while capture remains local | Not run; source borrowing alone does not prove Android device continuity. |
 | Interrupted upload/process kill/relaunch and explicit retry | Not run on Android; delayed server upload also has the proven terminal-recovery blocker. |
 | Host stop missed during room disconnect, then resume | Core snapshot/stop races tested; device/server path not run. |
-| Background, lock, audio-focus interruption | Lock and background pass in short takes on one Galaxy A15 (above). Long locked takes and audio-focus interruption not run. |
+| Background, lock, audio-focus interruption | Lock and background pass on one Galaxy A15 (above). A 30 min locked take passes. Audio-focus interruption not run. |
 | Wired/Bluetooth route changes, unsupported sample formats | Not run; route-quality support must not be advertised yet. |
 
 ## Review follow-ups addressed in source
