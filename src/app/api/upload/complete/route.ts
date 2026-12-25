@@ -478,15 +478,12 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       segmentAudioMissing = materialized.segmentCount < segments.length;
       track = await db.track.findUnique({ where: { id: trackId } });
     } else if (latestSegmentComplete) {
-      if (recoveredPartial) {
-        const materialized = await materializeTrack(trackId, { partial: true });
-        diagnostics.materialized(materialized.status);
-      } else {
-        const materialized = await materializeTrack(trackId);
-        diagnostics.materialized(materialized.status);
-        if (fullRecordingReceived && materialized.status === "failed") {
-          throw new Error("Late full recording not applied: failed");
-        }
+      const materialized = recoveredPartial
+        ? await materializeTrack(trackId, { partial: true })
+        : await materializeTrack(trackId);
+      diagnostics.materialized(materialized.status);
+      if (fullRecordingReceived && materialized.status !== "complete") {
+        throw new Error(`Late full recording not applied: ${materialized.status}`);
       }
       track = await db.track.findUnique({ where: { id: trackId } });
     } else {
@@ -503,7 +500,7 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     if (fullRecordingReceived) {
       // Only now is the segment no longer a rebuilt one. If anything above
       // failed, the marker is still set, so the recorder can simply retry.
-      track = await finishFullRecording(trackId, segmentId, {
+      track = await finishFullRecording(sessionId, trackId, segmentId, {
         segmentAudioMissing,
       });
     }

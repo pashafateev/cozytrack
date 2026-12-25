@@ -13,6 +13,7 @@ import {
   trackSegmentSourceRecordingExists,
   trackSegmentSourceRecordingKey,
 } from "@/lib/s3";
+import { withSessionLock } from "@/lib/session-lock";
 
 /**
  * Makes the full recording the segment's audio from the next materialization
@@ -54,31 +55,39 @@ export async function receiveFullRecording(
   });
 }
 
-/** Clears what no longer holds once the track is built from the full recording. */
+/**
+ * Clears what no longer holds once the track is built from the full recording.
+ * All or nothing, so a failure leaves the upload retryable. The session lock
+ * keeps two segments finishing at once from each still seeing the other as
+ * rebuilt, and orders this against finalize.
+ */
 export async function finishFullRecording(
+  sessionId: string,
   trackId: string,
   segmentId: string,
   options: { segmentAudioMissing: boolean },
 ) {
-  await db.trackSegment.update({
-    where: { id: segmentId },
-    data: { recoveredFromChunks: false },
-  });
-  // A gap in this segment is filled. Another segment that was rebuilt, or
-  // that never delivered its audio, still leaves the track incomplete.
-  if (!options.segmentAudioMissing) {
-    await db.track.updateMany({
-      where: {
-        id: trackId,
-        partial: true,
-        segments: { every: { status: "complete", recoveredFromChunks: false } },
-      },
-      data: { partial: false },
+  return await withSessionLock(sessionId, async (tx) => {
+    await tx.trackSegment.update({
+      where: { id: segmentId },
+      data: { recoveredFromChunks: false },
     });
-  }
-  await db.track.updateMany({
-    where: { id: trackId, session: { status: "ready" } },
-    data: { replacedAfterFinalizeAt: new Date() },
+    // A gap in this segment is filled. Another segment that was rebuilt, or
+    // that never delivered its audio, still leaves the track incomplete.
+    if (!options.segmentAudioMissing) {
+      await tx.track.updateMany({
+        where: {
+          id: trackId,
+          partial: true,
+          segments: { every: { status: "complete", recoveredFromChunks: false } },
+        },
+        data: { partial: false },
+      });
+    }
+    await tx.track.updateMany({
+      where: { id: trackId, session: { status: "ready" } },
+      data: { replacedAfterFinalizeAt: new Date() },
+    });
+    return await tx.track.findUnique({ where: { id: trackId } });
   });
-  return await db.track.findUnique({ where: { id: trackId } });
 }

@@ -389,6 +389,24 @@ export async function materializeTrack(
     };
   }
 
+  // A full recording may have been received for one of these segments since
+  // they were read, and its own materialization may already have finished. The
+  // file just written would then have put the shorter version back, so build it
+  // again. Checked after writing: anything received later writes later too.
+  const receivedMeanwhile = await db.trackSegment.findMany({
+    where: { trackId, fullRecordingReceivedAt: { not: null } },
+    select: { id: true, fullRecordingReceivedAt: true },
+  });
+  if (
+    receivedMeanwhile.some(
+      (now) =>
+        now.fullRecordingReceivedAt &&
+        !segments.find((read) => read.id === now.id)?.fullRecordingReceivedAt,
+    )
+  ) {
+    return await materializeTrack(trackId, deps);
+  }
+
   return {
     trackId,
     status: "complete",
