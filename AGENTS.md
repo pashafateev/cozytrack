@@ -19,7 +19,7 @@
 
 ## Handling Review Feedback
 
-This applies to every review comment on a pull request, from a person or from an automated reviewer (for example the Codex review that runs on each push).
+This applies to every review comment on a pull request, from a person or from an automated reviewer (for example the Codex app, which reviews a PR when it opens or on an `@codex review` comment).
 
 Sort each finding before writing any code:
 
@@ -30,7 +30,7 @@ Sort each finding before writing any code:
 Then:
 
 - Reply on the PR once per review round, stating for each finding which of the three it was, with the issue link where there is one.
-- Do not push a change only to satisfy a finding that belongs in an issue. Every push invites another automated review, and a PR should not grow past its brief one round at a time.
+- Do not push a change only to satisfy a finding that belongs in an issue. A PR should not grow past its brief one round at a time.
 - A fix needs a failing test first, like any other change.
 - If a PR keeps drawing new findings round after round (about three rounds), stop and tell the user what the pattern is instead of continuing to fix. Something structural is usually behind it: a design that needs simplifying, or scope that belongs in a separate change.
 - When a finding exists only because of something the PR added beyond its brief, consider removing that addition before building more on top of it.
