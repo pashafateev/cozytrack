@@ -247,7 +247,13 @@ export class RecordingCoordinator {
         const matchesHint = !hint || (Date.parse(hint.sessionStartedAt) === Date.parse(take?.startedAt ?? "") &&
           (hint.takeId === undefined || hint.takeId === take?.id));
         if (!this.active && take && matchesHint && this.canCapture(take, revision)) {
-          await this.startCapture(take, revision);
+          try {
+            await this.startCapture(take, revision);
+          } catch (error) {
+            // The caller gets the error, not the take that ended: send it from here.
+            if (stopped && !stopped.interrupted) this.uploadInBackground(stopped.id);
+            throw error;
+          }
         }
         return stopped;
       });

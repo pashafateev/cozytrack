@@ -84,4 +84,19 @@ describe("a host stop missed while an earlier take is still uploading", () => {
     upload.resolve();
     await vi.waitFor(() => expect(h.recordings.size).toBe(0));
   });
+
+  it.each([
+    ["the network", (h: Awaited<ReturnType<typeof ready>>) =>
+      h.sessionApi.beginRecording.mockRejectedValueOnce(new TypeError("cannot start"))],
+    ["the microphone", (h: Awaited<ReturnType<typeof ready>>) =>
+      h.recorder.start.mockRejectedValueOnce(new Error("cannot start"))],
+  ])("still sends the earlier take when %s prevents the next one from starting", async (_reason, fail) => {
+    const h = await ready();
+    await h.coordinator.catchUp();
+    h.sessionApi.getRecordingState.mockResolvedValue(nextTake);
+    fail(h);
+    await expect(h.coordinator.catchUp()).rejects.toThrow("cannot start");
+    await vi.waitFor(() => expect(h.recordings.has(uuid(100))).toBe(false));
+    expect(h.uploadFile).toHaveBeenCalledExactlyOnceWith(uuid(100), expect.any(String));
+  });
 });
