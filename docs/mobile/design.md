@@ -1,8 +1,10 @@
-# Design
+# Mobile guest client design
 
 ## Context
 
-See `proposal.md` for motivation and scope. Cozytrack's durable recording behavior is currently browser-only: `CozyRecorder` consumes a browser `MediaStream` through RecordRTC, browser backup uses OPFS with IndexedDB fallback, and the studio combines capture, Web Audio processing, LiveKit components, and DOM UI. The server-side protocol is already independent of that UI: host-controlled recording takes, participant tracks/segments, presigned direct uploads, completion, and recording-scoped upload tokens are durable APIs.
+This is the design for the Android guest pilot. Results and remaining checks are in [evidence.md](./evidence.md). The original proposal, requirements, and task list are in [git history](https://github.com/pashafateev/cozytrack/tree/de394d26073243c99acfa7a7747d99b6bb7c8723/openspec/changes/add-mobile-guest-client).
+
+When the design was written, Cozytrack's durable recording behavior was browser-only: `CozyRecorder` consumes a browser `MediaStream` through RecordRTC, browser backup uses OPFS with IndexedDB fallback, and the studio combines capture, Web Audio processing, LiveKit components, and DOM UI. The server-side protocol is already independent of that UI: host-controlled recording takes, participant tracks/segments, presigned direct uploads, completion, and recording-scoped upload tokens are durable APIs.
 
 The existing `RecordingLifecycleController` isolates useful behavioral rules—local persistence before upload, per-slot finalization, upload drain before completion, and retained recovery copies—but its concrete `MediaStream` and `Blob` interfaces are browser-specific. Existing session authentication is cookie-based, and current client helpers assume relative same-origin API URLs.
 
@@ -76,7 +78,7 @@ The pilot first produces an artifact accepted by the current presign/completion/
 3. Run the Android device evidence matrix and record artifact, interruption, connectivity, and audio-ownership results before offering the pilot beyond controlled testing.
 4. Keep the mobile client clearly marked as a pilot until every feasibility requirement passes. Rollback consists of withholding the native client; existing browser and server behavior require no data migration or API rollback.
 
-## Feasibility findings during apply
+## Feasibility findings
 
 The prototype uses a separate Expo development build, a user-provided LiveKit
 microphone track, and an Android native PCM listener attached to LiveKit's
@@ -87,14 +89,7 @@ foreground service holds capture and the room while the guest is off screen; it
 is measured on one device so far (see `evidence.md`). If Android refuses it,
 backgrounding interrupts local capture.
 
-Apply is paused: native build/device checks require an Android SDK/device, and
-the final-only local-file approach has exposed a server-contract gate. Existing
-orphan recovery marks quiet tracks with no remote chunks failed, after which
-presign rejects retained final uploads. Neither a valid guest cookie nor an
-upload-scoped token can reopen that terminal track. The prototype keeps local
-files rather than bypassing authorization.
-
-See [evidence.md](./evidence.md) for the regression demonstration and remaining
-acceptance matrix. Resolve recoverable upload ownership/server recovery fencing
-in a reviewed follow-on decision before claiming delayed native recovery works.
-Do not archive this change or mark device-dependent tasks complete.
+The prototype first exposed a server-contract gap: orphan recovery marked quiet
+tracks with no remote chunks failed, and presign then rejected the retained final
+upload. The presign route now accepts that late upload under the limits described
+in [evidence.md](./evidence.md), which also lists the device checks still to run.

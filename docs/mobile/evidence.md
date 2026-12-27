@@ -69,7 +69,6 @@ native build and unit tests have passed since; device results are further down.
 | `cd mobile && CI=1 npm run export:android` | Passed: Android JavaScript/Hermes bundle. Not a native compilation. |
 | `cd mobile && CI=1 npm run prebuild:android` | Passed: Android configuration generated; local Expo module and LiveKit packages resolve in autolinking. |
 | `cd mobile/android && ./gradlew :cozytrack-recording:testDebugUnitTest :app:assembleDebug --no-daemon` | Attempted with an isolated Gradle cache; blocked before Kotlin compilation: **SDK location not found**. Gradle 9.4.1 ran on the installed JDK 26. Native tests have not run. |
-| `openspec validate add-mobile-guest-client --strict --no-interactive` | Passed. Artifact validity does not mean task/device completion. |
 
 The strict core check command, from the repository root:
 
