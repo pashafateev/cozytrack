@@ -149,7 +149,8 @@ class OpusWebmEncoderDeviceTest {
 
     @Test
     fun aRecordingConvertedWhileItGrowsIsTheSameLength() {
-        // A whole number of frames: the input is ended by an empty frame.
+        // A whole number of frames, all converted before the capture closes: unless a
+        // frame was still waiting for the encoder, the input is ended by an empty frame.
         convertWhileItGrows(6L * BYTES_PER_SECOND)
     }
 
