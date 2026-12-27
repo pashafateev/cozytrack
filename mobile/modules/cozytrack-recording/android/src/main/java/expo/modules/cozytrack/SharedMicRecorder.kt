@@ -13,6 +13,23 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
+/** Where microphone samples come from: LiveKit in the app, a stand-in in JVM tests. */
+interface SampleSource {
+    fun register(sink: AudioTrackSink)
+    fun unregister(sink: AudioTrackSink)
+}
+
+/** LiveKit's one microphone, shared with the call. */
+object LiveKitMicrophone : SampleSource {
+    override fun register(sink: AudioTrackSink) {
+        LiveKitReactNative.audioRecordSamplesDispatcher.registerSink(sink)
+    }
+
+    override fun unregister(sink: AudioTrackSink) {
+        LiveKitReactNative.audioRecordSamplesDispatcher.unregisterSink(sink)
+    }
+}
+
 /**
  * Borrows LiveKit's one microphone's PCM dispatcher. Never opens AudioRecord,
  * changes publication ownership, or sends audio samples through JavaScript.
@@ -24,9 +41,13 @@ class SharedMicRecorder(
     private val files: RecordingFiles,
     private val isRoomHeld: () -> Boolean,
     private val encodeFile: (File, File) -> Unit = { pcm, output -> OpusWebmEncoder().encode(pcm, output) },
+    private val requireEncoder: () -> Unit = { OpusWebmEncoder().requireEncoder() },
+    private val microphone: SampleSource = LiveKitMicrophone,
+    /** Converts a take while it is captured: samples to follow, the finished file, and whether to stop. */
+    private val encodeWhileCapturing: (PcmFrames, File, () -> Boolean) -> Unit =
+        { frames, output, cancelled -> OpusWebmEncoder().encode(frames, output, cancelled) },
     private val onError: (String, String) -> Unit
 ) {
-    private val encoder = OpusWebmEncoder()
     private val cleanup = Executors.newSingleThreadExecutor()
     @Volatile private var active: Capture? = null
     @Volatile private var foreground = true
@@ -37,7 +58,7 @@ class SharedMicRecorder(
     fun start(id: String) {
         check(foreground || isRoomHeld()) { "This pilot records only while its screen is in the foreground" }
         check(active == null) { "A local recorder already owns the microphone samples" }
-        encoder.requireEncoder()
+        requireEncoder()
         val directory = files.directory(id)
         check(File(directory, "recording.json").exists()) { "Persist a manifest before capture starts" }
         check(!File(directory, "capture.pcm").exists()) { "Never overwrite a retained recording" }
@@ -113,6 +134,9 @@ class SharedMicRecorder(
         if (output.length() == 0L) encodeFile(samples, output)
     }
 
+    /** Stops a stopped take's conversion, so that its files can be removed. */
+    fun stopConverting(id: String): Unit = TODO()
+
     private fun samplesMs(samples: File) = samples.length() / 2 * 1000L / OpusWebmEncoder.SAMPLE_RATE
 
     private fun checkedSamples(id: String): File {
@@ -175,7 +199,7 @@ class SharedMicRecorder(
                     writerFinished.countDown()
                 }
             }
-            LiveKitReactNative.audioRecordSamplesDispatcher.registerSink(this)
+            microphone.register(this)
             attached = true
             watchdog.scheduleAtFixedRate({
                 if (accepting && SystemClock.elapsedRealtime() - lastSampleMs > 3000) {
@@ -229,7 +253,7 @@ class SharedMicRecorder(
         fun close() {
             if (closed) return
             if (attached) {
-                LiveKitReactNative.audioRecordSamplesDispatcher.unregisterSink(this)
+                microphone.unregister(this)
                 attached = false
             }
             accepting = false
