@@ -131,6 +131,20 @@ describe("when the app is opened again", () => {
     expect(h.sessionApi.presignFinal).not.toHaveBeenCalled();
   });
 
+  it("still sends the other recordings when one cannot be made ready", async () => {
+    const h = sending([retained(1, { state: "uploading" }), retained(2)]);
+    const update = h.store.update.getMockImplementation()!;
+    h.store.update.mockImplementation(async (recording) => {
+      if (recording.id === uuid(1)) throw new Error("No space left on device");
+      await update(recording);
+    });
+    await h.sender.start();
+    await settle();
+    expect(h.onError).toHaveBeenCalledWith(expect.objectContaining({ message: "No space left on device" }));
+    expect(h.recordings.has(uuid(1))).toBe(true);
+    expect(h.recordings.has(uuid(2))).toBe(false);
+  });
+
   it("does nothing until it is started, and nothing by itself once stopped", async () => {
     const h = sending([retained(1)]);
     await h.sender.wake();
@@ -552,11 +566,11 @@ describe("a recording that belongs to another server", () => {
   it("is sent once the phone is set up for that server again", async () => {
     const h = await started([foreign(), retained(2)]);
     expect(h.recordings.has(uuid(2))).toBe(false);
-    const other = { ...h.sessionApi, origin: otherOrigin, presignFinal: vi.fn(h.sessionApi.presignFinal) };
-    h.server.api = other;
+    h.sessionApi.presignFinal.mockClear();
+    h.server.api = { ...h.sessionApi, origin: otherOrigin };
     await h.sender.wake();
     await settle();
-    expect(other.presignFinal).toHaveBeenCalledExactlyOnceWith(foreign().identity);
+    expect(h.sessionApi.presignFinal).toHaveBeenCalledExactlyOnceWith(foreign().identity);
     expect(h.recordings.size).toBe(0);
   });
 

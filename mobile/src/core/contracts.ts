@@ -105,6 +105,8 @@ export type LocalRecording = {
   finalUploaded?: boolean;
   /** Capture was truncated/faulted; only explicit retry may transfer it. */
   interrupted?: boolean;
+  /** The studio refused it, as `error` says; only explicit retry sends it again. */
+  refused?: boolean;
 };
 
 export interface LocalRecordingStore {

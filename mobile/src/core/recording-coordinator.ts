@@ -38,6 +38,8 @@ export class RecordingCoordinator {
   private startPending = false;
   /** Admission whose outcome is unknown. Repeating its id cannot add a segment. */
   private admission: { takeId: string; id: string } | null = null;
+  /** A capture whose manifest may exist although the recorder has not started. */
+  private starting: { id: string; takeId: string } | null = null;
   private nextSnapshot = 0;
   private latestSnapshot: { sequence: number; take: RecordingTake | null } | null = null;
   private phase: CoordinatorState["phase"] = "idle";
@@ -74,9 +76,12 @@ export class RecordingCoordinator {
     return this.active !== null && this.active.durationMs === undefined;
   }
 
-  /** The recording this visit is capturing. The sender leaves it alone. */
+  /**
+   * The recording this visit is capturing, from before its details are on the
+   * phone until capture has ended. The sender leaves it alone.
+   */
   liveCapture(): { id: string; takeId: string } | null {
-    return this.active ? { id: this.active.id, takeId: this.active.identity.takeId } : null;
+    return this.active ? { id: this.active.id, takeId: this.active.identity.takeId } : this.starting;
   }
 
   private emit(): void {
@@ -270,6 +275,7 @@ export class RecordingCoordinator {
       // and new segment id must still belong to this attempt alone. Admission
       // has already created a server segment, so persist its identity/token
       // even when a stop or newer snapshot cancelled capture during the request.
+      this.starting = { id, takeId: take.id };
       await this.deps.store.create(copy(recording));
       if (!this.canCapture(take, revision)) {
         recording = {
@@ -296,6 +302,7 @@ export class RecordingCoordinator {
       }
       throw error;
     } finally {
+      this.starting = null;
       if (!this.active) {
         this.phase = "idle";
         this.emit();
