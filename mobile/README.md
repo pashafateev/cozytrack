@@ -112,7 +112,8 @@ Android's real Opus encoder does not run in those tests. It is covered by tests
 that need an attached phone (or emulator) with USB debugging on; CI only compiles
 them. They check that a finished recording, and one that grows while it is
 converted, each become a single 48 kHz mono Opus track of the same length, and
-that five minutes of audio convert in well under 30 seconds:
+that five minutes of audio convert at least twice as fast as they were recorded
+(the Galaxy A15 manages about 4x):
 
 ```sh
 # mobile/android
@@ -159,20 +160,24 @@ not extend upload authorization indefinitely.
 - This prototype writes raw PCM locally during capture and uploads the final
   WebM after stop. It **does not yet stream crash-safety WebM chunks to S3** as the
   browser recorder does. Server-side orphan recovery cannot recover phone-only
-  audio. Both the PCM and the growing WebM are on disk during a take: a 30-minute
-  PCM16 mono 48 kHz take uses about 173 MB of PCM, plus about 58 MB of WebM at
-  the requested 256 kbps.
+  audio. A 30-minute PCM16 mono 48 kHz take uses about 173 MB of PCM on disk.
+  Android's WebM writer keeps an audio-only file in memory until the take ends
+  and writes it out then, so the converted audio also takes about 58 MB of memory
+  per 30 minutes (256 kbps) while recording, and the same on disk afterwards.
 - The take is converted to WebM while it records, so only its last moments are
   left to convert after stop. Before this, conversion started after stop and ran
   at about 4x real time on the Galaxy A15, so a 30 minute take reached the host
   about 8 minutes late
   ([issue 230](https://github.com/pashafateev/cozytrack/issues/230)).
-  **Not measured yet: how soon after stop a 30 minute take now reaches the host.
-  This sentence is to be replaced with the figure from the phone.**
+  Measured on the Galaxy A15 on 2026-12-27: a 30 minute take recorded with the
+  screen locked was complete on the host 2.9 seconds after the host pressed stop.
+  The converted file was ready about 1 second after the capture closed (under
+  0.1 seconds for takes of 15 to 30 seconds), and had every 20 ms of the take.
 - If converting while recording fails, or the app is killed mid-take, the take is
-  converted from the retained PCM before upload instead. That conversion no
-  longer waits on the encoder after every frame or on storage after every write,
-  but its speed on a phone has not been re-measured either.
+  converted from the retained PCM before upload instead. That conversion still
+  runs at about 4x real time on the Galaxy A15 (five minutes of audio in 74 to
+  83 seconds), so a 30 minute take recovered this way takes about 8 minutes to
+  convert.
 - The conversion does not hold up anything else: the host can start another take
   meanwhile, and leaving the room turns the microphone off at once. After leaving,
   a "Sending your recording" notification stays until the audio is sent. Closing
