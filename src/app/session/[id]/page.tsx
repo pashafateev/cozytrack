@@ -29,6 +29,9 @@ interface Track {
   createdAt: string;
   deviceLabel: string | null;
   isBuiltInMic: boolean;
+  partial?: boolean;
+  rebuiltFromChunks?: boolean;
+  replacedAfterFinalizeAt?: string | null;
 }
 
 interface Session {
@@ -241,93 +244,114 @@ export default function SessionDetailPage() {
             >
               {session.tracks.map((t, trackIndex) => {
                 const isPlaying = playing === t.id;
+                const mayBeIncomplete =
+                  t.status === "complete" &&
+                  Boolean(t.partial || t.rebuiltFromChunks);
                 return (
                   <div
                     key={t.id}
-                    className="flex items-center gap-3.5 py-3.5 px-4"
+                    className="py-3.5 px-4"
                     style={{ background: "var(--card)" }}
                   >
-                    {/* Avatar */}
-                    <div
-                      className="w-[30px] h-[30px] rounded-full flex items-center justify-center flex-shrink-0 border"
-                      style={{
-                        background: "var(--card-hi)",
-                        borderColor: "var(--border-hi)",
-                      }}
-                    >
-                      <span
-                        className="text-[11px] font-semibold"
-                        style={{ color: speakerHue(trackIndex) }}
+                    <div className="flex items-center gap-3.5">
+                      {/* Avatar */}
+                      <div
+                        className="w-[30px] h-[30px] rounded-full flex items-center justify-center flex-shrink-0 border"
+                        style={{
+                          background: "var(--card-hi)",
+                          borderColor: "var(--border-hi)",
+                        }}
                       >
-                        {t.participantName.charAt(0).toUpperCase()}
-                      </span>
-                    </div>
+                        <span
+                          className="text-[11px] font-semibold"
+                          style={{ color: speakerHue(trackIndex) }}
+                        >
+                          {t.participantName.charAt(0).toUpperCase()}
+                        </span>
+                      </div>
 
-                    {/* Name + peak */}
-                    <div className="w-[90px] flex-shrink-0 min-w-0">
-                      <div className="text-[13px] font-semibold text-text truncate flex items-center gap-1">
-                        <span className="truncate">{t.participantName}</span>
-                        {t.isBuiltInMic && (
-                          <span
-                            title="Recorded with built-in mic"
-                            aria-label="Recorded with built-in mic"
+                      {/* Name + peak */}
+                      <div className="w-[90px] flex-shrink-0 min-w-0">
+                        <div className="text-[13px] font-semibold text-text truncate flex items-center gap-1">
+                          <span className="truncate">{t.participantName}</span>
+                          {t.isBuiltInMic && (
+                            <span
+                              title="Recorded with built-in mic"
+                              aria-label="Recorded with built-in mic"
+                            >
+                              <IcoAlert size={11} color="var(--warn)" />
+                            </span>
+                          )}
+                        </div>
+                        <div className="font-mono text-[10px] text-text-3 mt-0.5">
+                          {formatDuration(t.durationMs)}
+                        </div>
+                      </div>
+
+                      {/* Play button is a placeholder until #24 wires real audio. */}
+                      <button
+                        type="button"
+                        disabled={t.status !== "complete"}
+                        onClick={() => setPlaying(isPlaying ? null : t.id)}
+                        title={
+                          t.status === "complete"
+                            ? "In-browser playback coming soon"
+                            : `Track is ${t.status}`
+                        }
+                        className="w-7 h-7 rounded-full flex items-center justify-center flex-shrink-0 border disabled:opacity-30 disabled:cursor-not-allowed"
+                        style={{
+                          borderColor: "var(--border-hi)",
+                          background: isPlaying ? "var(--card-hi)" : "transparent",
+                        }}
+                      >
+                        {isPlaying ? (
+                          <IcoPause size={11} color="var(--text-2)" />
+                        ) : (
+                          <IcoPlay size={11} color="var(--text-2)" />
+                        )}
+                      </button>
+
+                      {/* Decorative placeholder waveform. Real extraction tracked in #24. */}
+                      <div className="flex-1 min-w-0">
+                        <Waveform height={26} seed={seedFromId(t.id)} played={isPlaying ? 0.1 : 0} />
+                      </div>
+
+                      {/* Status + download */}
+                      <div className="flex items-center gap-2.5 flex-shrink-0">
+                        <span
+                          className="font-mono text-[10px] uppercase tracking-[0.05em]"
+                          style={{
+                            color: mayBeIncomplete
+                              ? "var(--warn)"
+                              : statusColor(t.status),
+                          }}
+                        >
+                          {mayBeIncomplete ? "may be incomplete" : t.status}
+                        </span>
+                        {t.status === "complete" && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => handleDownload(t.id, t.participantName)}
+                            title="Download this track"
                           >
-                            <IcoAlert size={11} color="var(--warn)" />
-                          </span>
+                            <IcoDownload size={12} color="currentColor" />
+                          </Button>
                         )}
                       </div>
-                      <div className="font-mono text-[10px] text-text-3 mt-0.5">
-                        {formatDuration(t.durationMs)}
-                      </div>
                     </div>
-
-                    {/* Play button is a placeholder until #24 wires real audio. */}
-                    <button
-                      type="button"
-                      disabled={t.status !== "complete"}
-                      onClick={() => setPlaying(isPlaying ? null : t.id)}
-                      title={
-                        t.status === "complete"
-                          ? "In-browser playback coming soon"
-                          : `Track is ${t.status}`
-                      }
-                      className="w-7 h-7 rounded-full flex items-center justify-center flex-shrink-0 border disabled:opacity-30 disabled:cursor-not-allowed"
-                      style={{
-                        borderColor: "var(--border-hi)",
-                        background: isPlaying ? "var(--card-hi)" : "transparent",
-                      }}
-                    >
-                      {isPlaying ? (
-                        <IcoPause size={11} color="var(--text-2)" />
-                      ) : (
-                        <IcoPlay size={11} color="var(--text-2)" />
-                      )}
-                    </button>
-
-                    {/* Decorative placeholder waveform. Real extraction tracked in #24. */}
-                    <div className="flex-1 min-w-0">
-                      <Waveform height={26} seed={seedFromId(t.id)} played={isPlaying ? 0.1 : 0} />
-                    </div>
-
-                    {/* Status + download */}
-                    <div className="flex items-center gap-2.5 flex-shrink-0">
-                      <span
-                        className="font-mono text-[10px] uppercase tracking-[0.05em]"
-                        style={{ color: statusColor(t.status) }}
-                      >
-                        {t.status}
-                      </span>
-                      {t.status === "complete" && (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => handleDownload(t.id, t.participantName)}
-                          title="Download this track"
-                        >
-                          <IcoDownload size={12} color="currentColor" />
-                        </Button>
-                      )}
-                    </div>
+                    {mayBeIncomplete && (
+                      <p className="mt-2 text-xs text-warn">
+                        {t.rebuiltFromChunks
+                          ? `Rebuilt from the pieces that reached the server, so the end may be missing. Ask ${t.participantName} to reopen the studio in the same browser and press Retry upload.`
+                          : "Some of this recording never reached the server."}
+                      </p>
+                    )}
+                    {t.replacedAfterFinalizeAt && (
+                      <p className="mt-2 text-xs text-warn">
+                        {`Full recording arrived ${new Date(t.replacedAfterFinalizeAt).toLocaleString()}, after this session was finished. If you had already imported it, import it again.`}
+                      </p>
+                    )}
                   </div>
                 );
               })}

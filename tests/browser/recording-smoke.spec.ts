@@ -1883,3 +1883,92 @@ test("publishes the additional host channel as one centered remote track while r
     await guestContext.close();
   }
 });
+
+// Issue #226: the server rebuilds a shortened track from the chunks that
+// arrived, the host finishes, and the guest's full recording comes later.
+test("uses a guest's full recording that arrives after they dropped offline", async ({
+  browser,
+  page,
+}) => {
+  test.setTimeout(240_000);
+  const guestContext = await browser.newContext({
+    permissions: ["microphone"],
+    viewport: { width: 1280, height: 720 },
+  });
+  try {
+    const sessionId = await createAndJoinHostStudio(
+      page,
+      `Offline guest ${Date.now()}`,
+      "Offline Test Host",
+    );
+    const guest = await guestContext.newPage();
+    const guestName = "Offline Guest";
+    await joinGuestStudio(
+      guest,
+      await createInviteUrl(page, sessionId),
+      sessionId,
+      guestName,
+    );
+    const guestTrack = () =>
+      db.track.findFirstOrThrow({
+        where: { sessionId, participantName: guestName },
+        include: { segments: true },
+      });
+    const storedBytes = async (key: string) =>
+      (
+        await createS3Client().send(
+          new HeadObjectCommand({ Bucket: requiredEnv("S3_BUCKET_NAME"), Key: key }),
+        )
+      ).ContentLength ?? 0;
+
+    await test.step("record, with the guest offline for the last 20 s", async () => {
+      await page.getByRole("button", { name: "Start recording" }).click();
+      await expect(
+        guest.getByRole("status", { name: "Recording in progress" }),
+      ).toBeVisible({ timeout: 30_000 });
+      await guest.waitForTimeout(12_000);
+      await guestContext.setOffline(true);
+      await guest.waitForTimeout(20_000);
+      await page.getByRole("button", { name: "Stop recording" }).click();
+    });
+
+    await test.step("finish while the guest is still offline", async () => {
+      const finish = page.getByRole("button", { name: "Finish recording" });
+      await expect(finish).toBeEnabled({ timeout: 70_000 });
+      await expect(async () => {
+        if (await finish.isVisible()) await finish.click();
+        await expect(page.getByText("Ready for ingest")).toBeVisible({ timeout: 10_000 });
+      }).toPass({ timeout: 90_000 });
+    });
+
+    const rebuilt = await guestTrack();
+    expect(rebuilt).toMatchObject({ status: "complete" });
+    expect(rebuilt.segments[0].recoveredFromChunks).toBe(true);
+    const rebuiltBytes = await storedBytes(rebuilt.s3Key);
+    await page.goto(`/session/${sessionId}`);
+    await expect(page.getByText("may be incomplete", { exact: true })).toBeVisible();
+
+    await test.step("the guest comes back and retries", async () => {
+      await guestContext.setOffline(false);
+      await guest.getByRole("button", { name: "Retry upload" }).click();
+      await expect(guest.getByText("Local backup uploaded")).toBeVisible({
+        timeout: 30_000,
+      });
+    });
+
+    const replaced = await guestTrack();
+    expect(replaced).toMatchObject({ status: "complete", partial: false });
+    expect(replaced.replacedAfterFinalizeAt).not.toBeNull();
+    expect(replaced.segments[0].recoveredFromChunks).toBe(false);
+    // About 32 s were recorded and about 12 s reached the server in time.
+    expect(replaced.segments[0].encodedMediaDurationMs ?? 0).toBeGreaterThan(28_000);
+    expect(replaced.durationMs ?? 0).toBeGreaterThan(28_000);
+    expect(await storedBytes(replaced.s3Key)).toBeGreaterThan(rebuiltBytes * 2);
+
+    await page.reload();
+    await expect(page.getByText(/Full recording arrived/)).toBeVisible();
+    await expect(page.getByText("may be incomplete", { exact: true })).toBeHidden();
+  } finally {
+    await guestContext.close();
+  }
+});

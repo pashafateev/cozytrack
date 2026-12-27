@@ -49,6 +49,14 @@ export async function retryLocalRecordingBackupUpload(
   try {
     recordUploadDiagnostic(context, { stage: "rebuild", outcome: "started" });
     const recording = await backupStore.buildRecordingBlob(manifest.id);
+    // A local write may have failed even when the server got that chunk.
+    // Keep incomplete backups downloadable, but never upload one as final.
+    if (
+      manifest.chunks.some((chunk, index) => chunk.chunkIndex !== index) ||
+      (manifest.recordingBytes !== undefined && recording.size !== manifest.recordingBytes)
+    ) {
+      throw new Error("Local backup is incomplete. Download the saved audio for recovery.");
+    }
     rebuilt = true;
     recordUploadDiagnostic(context, { stage: "rebuild", outcome: "succeeded", bytes: recording.size });
     const url = await getUploadUrl(

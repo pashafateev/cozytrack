@@ -29,12 +29,6 @@ jobs:
             const isDocsOnlyFile = (name) =>
               name.endsWith(".md") ||
               name.startsWith("docs/");
-            const isAutomaticCodexReviewIgnoredFile = (name) =>
-              isDocsOnlyFile(name) ||
-              [".gitignore", ".gitattributes", ".editorconfig"].includes(name) ||
-              name.startsWith(".github/ISSUE_TEMPLATE/") ||
-              name === ".github/PULL_REQUEST_TEMPLATE.md" ||
-              /\.(png|jpe?g|gif|webp|avif)$/i.test(name);
 
             const touchesServiceIntegration = (name) =>
               name === ".github/workflows/service-integration.yml" ||
@@ -100,34 +94,16 @@ jobs:
               /^src\/lib\/upload.*\.ts$/.test(name) ||
               name.startsWith("tests/browser/");
 
+            const touchesMobile = (name) =>
+              name === ".github/workflows/mobile.yml" ||
+              name.startsWith("mobile/") ||
+              name.startsWith("tests/mobile/");
+
             const docsOnly = names.length > 0 && names.every(isDocsOnlyFile);
             const baseline = !docsOnly;
-            const codexReviewPathEligible =
-              names.length > 0 && !names.every(isAutomaticCodexReviewIgnoredFile);
-            const codexReviewSameRepo =
-              context.payload.pull_request.head.repo?.full_name ===
-              `${context.repo.owner}/${context.repo.repo}`;
-            const codexReviewReady =
-              context.payload.pull_request.draft === false &&
-              context.payload.pull_request.user?.type !== "Bot";
-            const automaticCodexReview =
-              codexReviewPathEligible && codexReviewSameRepo && codexReviewReady;
-            let codexReviewSummary;
-            if (automaticCodexReview) {
-              codexReviewSummary = "runs automatically; manual via `/codex review`";
-            } else if (!codexReviewSameRepo) {
-              codexReviewSummary = "skipped for fork PRs";
-            } else if (!codexReviewPathEligible) {
-              codexReviewSummary =
-                "skipped for docs/metadata/assets-only changes; manual via `/codex review`";
-            } else if (context.payload.pull_request.draft) {
-              codexReviewSummary = "skipped for draft PRs; manual via `/codex review`";
-            } else {
-              codexReviewSummary =
-                "skipped for bot-authored PRs; manual via `/codex review`";
-            }
             const serviceIntegration = names.some(touchesServiceIntegration);
             const browserSmoke = names.some(touchesBrowserSmoke);
+            const mobile = names.some(touchesMobile);
             const tier = docsOnly
               ? "docs-only"
               : serviceIntegration && browserSmoke
@@ -148,7 +124,7 @@ jobs:
               `| Baseline validation | ${baseline ? "runs" : "skipped for docs-only changes"} |`,
               `| Browser recording smoke | ${browserSmoke ? "runs" : "skipped"} |`,
               `| Prisma and storage integration | ${serviceIntegration ? "runs" : "skipped"} |`,
-              `| Codex review | ${codexReviewSummary} |`,
+              `| Mobile app | ${mobile ? "runs" : "skipped"} |`,
               "",
               "<details>",
               "<summary>Changed files</summary>",

@@ -1,0 +1,102 @@
+name: Mobile app
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/mobile.yml"
+      - "mobile/**"
+      - "tests/mobile/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/mobile.yml"
+      - "mobile/**"
+      - "tests/mobile/**"
+
+permissions:
+  contents: read
+
+jobs:
+  app-tests:
+    name: Mobile app tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+  android:
+    name: Android native tests and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      # mobile/android does not exist yet at this point, so the Gradle cache is
+      # keyed on the files it is generated from.
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+          cache-dependency-path: |
+            mobile/package-lock.json
+            mobile/app.config.ts
+            mobile/modules/cozytrack-recording/android/build.gradle
+
+      - name: Install dependencies
+        working-directory: mobile
+        run: npm ci
+
+      - name: Generate the Android project
+        working-directory: mobile
+        env:
+          CI: "1"
+        run: npm run prebuild:android
+
+      # One architecture is enough to prove the app builds, and is much faster.
+      - name: Run native tests and build the app
+        working-directory: mobile/android
+        run: >-
+          ./gradlew :cozytrack-recording:testDebugUnitTest :app:assembleDebug
+          --no-daemon -PreactNativeArchitectures=arm64-v8a
+
+      - name: Upload native test reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-test-reports
+          path: |
+            mobile/modules/cozytrack-recording/android/build/reports/
+            mobile/modules/cozytrack-recording/android/build/test-results/
+          if-no-files-found: ignore
