@@ -131,6 +131,8 @@ vi.mock("@livekit/components-react", () => {
       );
     },
     RoomAudioRenderer: () => null,
+    AudioTrack: () => null,
+    useTracks: () => [],
     useConnectionState: () => studioPageHarness.roomConnectionState,
     useRemoteParticipants: () => remoteParticipants,
     useLocalParticipant: () => localParticipant,

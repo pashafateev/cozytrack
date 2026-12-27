@@ -109,3 +109,14 @@ export const IcoAlert = (p: IconProps) => (
     ]}
   />
 );
+
+export const IcoVolume = (p: IconProps) => (
+  <Paths
+    {...p}
+    d={["M11 5L6 9H3v6h3l5 4V5z", "M15.5 8.5a5 5 0 0 1 0 7", "M18.5 5.5a9 9 0 0 1 0 13"]}
+  />
+);
+
+export const IcoVolumeOff = (p: IconProps) => (
+  <Paths {...p} d={["M11 5L6 9H3v6h3l5 4V5z", "M22 9l-6 6", "M16 9l6 6"]} />
+);

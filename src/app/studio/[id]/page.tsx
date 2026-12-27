@@ -2,7 +2,7 @@
 
 // UI components from @livekit/components-react are intentionally not wrapped
 // by the Transport abstraction. If migrating off LiveKit, these components
-// (LiveKitRoom, RoomAudioRenderer, useLocalParticipant, useRemoteParticipants,
+// (LiveKitRoom, useLocalParticipant, useRemoteParticipants,
 // useSpeakingParticipants, etc.) would be replaced entirely, not adapted.
 // See src/lib/transport/ for the imperative transport wrapper.
 //
@@ -21,7 +21,6 @@ import {
 import { useParams } from "next/navigation";
 import {
   LiveKitRoom,
-  RoomAudioRenderer,
   useRemoteParticipants,
   useLocalParticipant,
   useConnectionState,
@@ -78,6 +77,9 @@ import {
 } from "@/components/MicMonitorToggle";
 import { useMicMonitor } from "@/hooks/useMicMonitor";
 import { useRemoteAudioLevels } from "@/hooks/useRemoteAudioLevels";
+import { useParticipantVolumes } from "@/hooks/useParticipantVolumes";
+import { ParticipantAudioRenderer } from "@/components/ParticipantAudioRenderer";
+import { ParticipantVolumeControl } from "@/components/ParticipantVolumeControl";
 import { useTimingDiagnostics } from "@/hooks/useTimingDiagnostics";
 import {
   advanceClipHold,
@@ -97,6 +99,7 @@ import { Wordmark } from "@/components/ui/Wordmark";
 import { type Status } from "@/components/ui/StatusDot";
 import { LavaLamp } from "@/components/LavaLamp";
 import { speakerHue } from "@/lib/speaker-hues";
+import { DEFAULT_PARTICIPANT_VOLUME } from "@/lib/participant-volume";
 import { getUploadPhase } from "@/lib/upload-progress";
 import {
   IcoAlert,
@@ -740,6 +743,7 @@ function RoomContent({
   const { localParticipant } = useLocalParticipant();
   const roomConnectionState = useConnectionState();
   const roomConnected = roomConnectionState === "connected";
+  const listening = useParticipantVolumes(sessionId);
   const transport = useTransport();
   const remoteParticipantNames = useMemo(() => {
     const next = new Map<string, string>();
@@ -1462,7 +1466,10 @@ function RoomContent({
   // approach, which only emitted while the LiveKit voice-activity heuristic
   // flagged a participant as "speaking" — fine for grid highlights but useless
   // for level monitoring (silent talkers + no clipping signal). See #47.
-  const remoteAudio = useRemoteAudioLevels(remoteParticipants);
+  const remoteAudio = useRemoteAudioLevels(
+    remoteParticipants,
+    listening.volumes,
+  );
 
   // Issue #7 investigation: ?timing=1 enables structured [TIMING] console logs
   // (getStats snapshots + chunk/start/stop events) for cross-track drift
@@ -2515,6 +2522,25 @@ function RoomContent({
       ? { dot: "var(--text-3)", label: "Connecting…" }
       : { dot: "var(--rec)", label: "Disconnected" };
 
+  // Remote people get a listening-volume popup; local tracks never do, because
+  // nothing here may touch what is captured or recorded.
+  const withVolumeControl = (
+    s: { key: string; name: string; kind: "slot" | "local" | "remote" },
+    content: ReactNode,
+  ) =>
+    s.kind === "remote" && listening.supported ? (
+      <ParticipantVolumeControl
+        key={s.key}
+        name={s.name}
+        value={listening.volumes.get(s.key) ?? DEFAULT_PARTICIPANT_VOLUME}
+        onChange={(next) => listening.setVolume(s.key, next)}
+      >
+        {content}
+      </ParticipantVolumeControl>
+    ) : (
+      content
+    );
+
   const chromeMode = isHost ? "ambient-2a" : "chromeless-2b";
 
   return (
@@ -2523,6 +2549,7 @@ function RoomContent({
       data-chrome={chromeMode}
       onPointerMove={isHost ? wakeControls : undefined}
     >
+      <ParticipantAudioRenderer volumes={listening.volumes} />
       <Aurora variant="studio" stars frame />
 
       {/* Stage — the lamp is the room. */}
@@ -2694,16 +2721,19 @@ function RoomContent({
 
             {/* Speaker chips — every track's proof-of-recording, always on. */}
             <div className="flex justify-center items-center gap-3 flex-wrap">
-            {speakers.map((s, i) => (
-              <SpeakerChip
-                key={s.key}
-                name={s.name}
-                hue={speakerHue(i)}
-                level={speakerLevel(s)}
-                status={s.kind === "remote" ? getRemoteStatus(s.key) : localStatus}
-                clipping={speakerClipping(s)}
-              />
-            ))}
+            {speakers.map((s, i) =>
+              withVolumeControl(
+                s,
+                <SpeakerChip
+                  key={s.key}
+                  name={s.name}
+                  hue={speakerHue(i)}
+                  level={speakerLevel(s)}
+                  status={s.kind === "remote" ? getRemoteStatus(s.key) : localStatus}
+                  clipping={speakerClipping(s)}
+                />,
+              ),
+            )}
             <InviteChip sessionId={sessionId} />
             {studioState === "connected" && (
               <span
@@ -2958,18 +2988,21 @@ function RoomContent({
               corner (28px inset + 36px button + gap); since the row is
               bottom-anchored, wrapping names grow upward, never under it. */}
           <div className="absolute bottom-11 left-0 right-0 z-20 flex justify-center items-center gap-[22px] flex-wrap px-24">
-            {speakers.map((s, i) => (
-              <span key={s.key} className="flex items-center gap-2">
-                <TalkingDot
-                  hue={speakerHue(i)}
-                  level={speakerLevel(s)}
-                  clipping={speakerClipping(s)}
-                />
-                <span className="text-[12px] font-medium text-text-2 whitespace-nowrap">
-                  {s.name}
-                </span>
-              </span>
-            ))}
+            {speakers.map((s, i) =>
+              withVolumeControl(
+                s,
+                <span key={s.key} className="flex items-center gap-2">
+                  <TalkingDot
+                    hue={speakerHue(i)}
+                    level={speakerLevel(s)}
+                    clipping={speakerClipping(s)}
+                  />
+                  <span className="text-[12px] font-medium text-text-2 whitespace-nowrap">
+                    {s.name}
+                  </span>
+                </span>,
+              ),
+            )}
           </div>
 
           {/* Overflow — mute, monitor, and quality live behind it. */}
@@ -3411,7 +3444,6 @@ export default function StudioPage() {
         onConnected={handleConnected}
         className="flex flex-col flex-1 min-h-0"
       >
-        <RoomAudioRenderer />
         <RoomContent
           sessionId={sessionId}
           participantName={participantName}
