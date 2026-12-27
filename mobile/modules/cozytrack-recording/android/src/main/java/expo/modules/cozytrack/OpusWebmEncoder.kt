@@ -55,6 +55,7 @@ class OpusWebmEncoder {
         requireEncoder()
         val temporary = File(output.parentFile, "encoding.webm")
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+        var working: RandomAccessFile? = null
         var muxer: MediaMuxer? = null
         var stream: CodecStream? = null
         var codecStarted = false
@@ -63,7 +64,13 @@ class OpusWebmEncoder {
             codec.configure(format(), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             codec.start()
             codecStarted = true
-            val mediaMuxer = MediaMuxer(temporary.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM)
+            // MediaMuxer(path) opens its file in "rws" mode, so every write the WebM
+            // writer makes waits for storage. Plain writes and one sync before the
+            // rename are as safe, and leave the disk to the capture.
+            val file = RandomAccessFile(temporary, "rw")
+            working = file
+            file.setLength(0)
+            val mediaMuxer = MediaMuxer(file.fd, MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM)
             muxer = mediaMuxer
             val codecStream = CodecStream(codec, mediaMuxer)
             stream = codecStream
@@ -75,7 +82,9 @@ class OpusWebmEncoder {
             codecStream.muxerStarted = false
             mediaMuxer.release()
             muxer = null
-            RandomAccessFile(temporary, "rw").use { it.fd.sync() }
+            file.fd.sync()
+            file.close()
+            working = null
             check(temporary.length() > 0 && temporary.renameTo(output)) {
                 "Could not commit local WebM; local PCM has been retained"
             }
@@ -86,6 +95,7 @@ class OpusWebmEncoder {
             runCatching { muxer?.release() }
             if (codecStarted) runCatching { codec.stop() }
             codec.release()
+            runCatching { working?.close() }
             // A partial file is useless: the next conversion starts from the samples.
             if (!committed) runCatching { temporary.delete() }
         }
