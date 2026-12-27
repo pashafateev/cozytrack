@@ -12,6 +12,7 @@ import {
   S3Client,
 } from "@aws-sdk/client-s3";
 import { PrismaClient } from "@prisma/client";
+import { signInAsHost } from "./host-sign-in";
 
 const db = new PrismaClient();
 const cleanupSessions = new Set<string>();
@@ -210,13 +211,17 @@ async function createAndJoinHostStudio(
   page: Page,
   sessionName: string,
   participantName: string,
+  options: { useSignInPage?: boolean } = {},
 ): Promise<string> {
-  const hostPassword = requiredEnv("HOST_PASSWORD");
-
   await test.step("sign in and create a session", async () => {
-    await page.goto("/signin?return_to=/");
-    await page.getByLabel("Password").fill(hostPassword);
-    await page.getByRole("button", { name: "Sign in" }).click();
+    if (options.useSignInPage) {
+      await page.goto("/signin?return_to=/");
+      await page.getByLabel("Password").fill(requiredEnv("HOST_PASSWORD"));
+      await page.getByRole("button", { name: "Sign in" }).click();
+    } else {
+      await signInAsHost(page);
+      await page.goto("/");
+    }
 
     await expect(page).toHaveURL(/\/$/);
     await page.getByPlaceholder(/Name this session/).fill(sessionName);
@@ -405,6 +410,7 @@ test("records a host track through the browser and stores a completed WebM", asy
     page,
     sessionName,
     participantName,
+    { useSignInPage: true },
   );
 
   await test.step("start and stop a short recording", async () => {

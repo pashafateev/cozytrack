@@ -81,6 +81,8 @@ jobs:
               name === "src/lib/devices.ts" ||
               name === "src/lib/livekit.ts" ||
               name === "src/lib/monitor-bus.ts" ||
+              name === "src/lib/participant-volume.ts" ||
+              name === "src/lib/received-level.ts" ||
               /^src\/lib\/recording-.*\.ts$/.test(name) ||
               name === "src/lib/recorder.ts" ||
               name === "src/lib/recovery.ts" ||
