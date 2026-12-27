@@ -49,6 +49,9 @@ jobs:
     name: Android native tests and build
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # Android 10 (SDK 29) and Android 14 (SDK 34).
+      ROBOLECTRIC_JARS: 10-robolectric-5803371-i7 14-robolectric-10818077-i7
 
     steps:
       - name: Check out repository
@@ -83,6 +86,40 @@ jobs:
         env:
           CI: "1"
         run: npm run prebuild:android
+
+      # Robolectric downloads these Android jars itself while the tests run, with
+      # no retry, and Maven Central sometimes answers 429. Fetch them first and
+      # save them before the tests, so a later failure cannot lose them. Update
+      # the list when the Robolectric version or a test's @Config(sdk) changes.
+      - name: Restore Robolectric Android jars
+        id: robolectric
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: robolectric-android-all-${{ env.ROBOLECTRIC_JARS }}
+
+      - name: Download Robolectric Android jars
+        if: steps.robolectric.outputs.cache-hit != 'true'
+        run: |
+          for version in $ROBOLECTRIC_JARS; do
+            path="org/robolectric/android-all-instrumented/$version"
+            jar="android-all-instrumented-$version.jar"
+            mkdir -p "$HOME/.m2/repository/$path"
+            cd "$HOME/.m2/repository/$path"
+            for file in "$jar" "$jar.sha512"; do
+              curl --fail --silent --show-error --location \
+                --retry 8 --retry-all-errors --retry-max-time 600 \
+                --output "$file" "https://repo1.maven.org/maven2/$path/$file"
+            done
+            echo "$(cat "$jar.sha512")  $jar" | sha512sum -c
+          done
+
+      - name: Save Robolectric Android jars
+        if: steps.robolectric.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: ${{ steps.robolectric.outputs.cache-primary-key }}
 
       # One architecture is enough to prove the app builds, and is much faster.
       - name: Run native tests and build the app
