@@ -22,10 +22,14 @@ has no host login, Record, take mutation, invite creation, or session-finalize A
   PCM is written on a bounded worker queue into app-private, non-backed-up files,
   with periodic sync and a final checked drain/sync. PCM/audio never crosses the
   JavaScript bridge.
-- On stop/recovery, Android MediaCodec/MediaMuxer is used to produce mono
-  48 kHz WebM/Opus at a requested 256 kbps. Unsupported capture formats,
-  codec absence, stalled callbacks, queue overflow, and final sync failures
-  interrupt recording instead of silently declaring success.
+- While a take is captured, a low-priority background thread reads the PCM
+  back from disk and uses Android MediaCodec/MediaMuxer to build mono 48 kHz
+  WebM/Opus at a requested 256 kbps, so that little is left to convert after
+  stop. The capture never depends on it: if that conversion fails, or the app
+  is killed mid-take, the same conversion runs from the retained PCM before
+  upload. Unsupported capture formats, codec absence, stalled callbacks, queue
+  overflow, and final sync failures interrupt recording instead of silently
+  declaring success.
 - Local PCM, final media, identifiers, and the upload-scoped capability remain
   until verified server completion or explicit discard. Interrupted files require
   an explicit recovery action. Startup recovery never automatically uploads.
@@ -98,9 +102,26 @@ npm run android
 ```
 
 The native unit tests cover manifest atomic replacement/path safety, private
-cookie persistence, cookie-free uploads, and redirect/origin rejection. They are
-separate from the mocked JavaScript adapter tests. A development build is required;
-Expo Go cannot load this custom native module.
+cookie persistence, cookie-free uploads, and redirect/origin rejection. They also
+run whole captures with stand-in samples and a stand-in encoder, to cover
+converting a take while it records. They are separate from the mocked JavaScript
+adapter tests. A development build is required; Expo Go cannot load this custom
+native module.
+
+Android's real Opus encoder does not run in those tests. It is covered by tests
+that need an attached phone (or emulator) with USB debugging on; CI only compiles
+them. They check that a finished recording, and one that grows while it is
+converted, each become a single 48 kHz mono Opus track of the same length, and
+that five minutes of audio convert in well under 30 seconds:
+
+```sh
+# mobile/android
+./gradlew :cozytrack-recording:connectedDebugAndroidTest --no-daemon
+adb logcat -d -s CozytrackEncodeTest   # measured conversion time and durations
+```
+
+The report is written to
+`modules/cozytrack-recording/android/build/reports/androidTests/connected/debug/`.
 
 ## Connect to a controlled test room
 
@@ -138,11 +159,20 @@ not extend upload authorization indefinitely.
 - This prototype writes raw PCM locally during capture and uploads the final
   WebM after stop. It **does not yet stream crash-safety WebM chunks to S3** as the
   browser recorder does. Server-side orphan recovery cannot recover phone-only
-  audio. A 30-minute PCM16 mono 48 kHz take uses about 173 MB before the final
-  compressed artifact and temporary encoding overhead.
-- Converting to WebM starts only after stop and runs at about 4x real time on the
-  Galaxy A15, so a 30 minute take reached the host about 8 minutes late. See
-  [issue 230](https://github.com/pashafateev/cozytrack/issues/230).
+  audio. Both the PCM and the growing WebM are on disk during a take: a 30-minute
+  PCM16 mono 48 kHz take uses about 173 MB of PCM, plus about 58 MB of WebM at
+  the requested 256 kbps.
+- The take is converted to WebM while it records, so only its last moments are
+  left to convert after stop. Before this, conversion started after stop and ran
+  at about 4x real time on the Galaxy A15, so a 30 minute take reached the host
+  about 8 minutes late
+  ([issue 230](https://github.com/pashafateev/cozytrack/issues/230)).
+  **Not measured yet: how soon after stop a 30 minute take now reaches the host.
+  This sentence is to be replaced with the figure from the phone.**
+- If converting while recording fails, or the app is killed mid-take, the take is
+  converted from the retained PCM before upload instead. That conversion no
+  longer waits on the encoder after every frame or on storage after every write,
+  but its speed on a phone has not been re-measured either.
 - The conversion does not hold up anything else: the host can start another take
   meanwhile, and leaving the room turns the microphone off at once. After leaving,
   a "Sending your recording" notification stays until the audio is sent. Closing
