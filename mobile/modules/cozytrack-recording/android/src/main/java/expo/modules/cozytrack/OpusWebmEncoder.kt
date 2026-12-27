@@ -33,6 +33,12 @@ class OpusWebmEncoder {
         }
     }
 
+    /**
+     * Converts a recording that may still be capturing, following it until
+     * the capture closes. [cancelled] stops it without leaving a finished file.
+     */
+    fun encode(frames: PcmFrames, output: File, cancelled: () -> Boolean = { false }): Long = TODO()
+
     fun encode(pcm: File, output: File): Long {
         val byteLength = pcm.length() / 2 * 2 // Drop only a torn last 16-bit sample.
         check(byteLength > 0) { "No captured microphone samples are available" }
