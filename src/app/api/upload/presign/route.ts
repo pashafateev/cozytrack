@@ -537,9 +537,18 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       ) {
         return NextResponse.json({ error: "forbidden" }, { status: 403 });
       }
+      // Recovery fails a track when it finds no audio in storage, but the
+      // recorder may still hold all of it: one that uploads only after the
+      // stop, or was offline throughout, has sent nothing yet. Its segment is
+      // left open in that case, so the full recording is still accepted. The
+      // URL is create-only, so nothing already stored can be overwritten.
+      const isLateFullRecording =
+        partNumber === 9999 &&
+        existingTrack.status === "failed" &&
+        !existingTrack.s3PurgedAt;
       if (
         !replacesRebuiltFile &&
-        (!UPLOADABLE_STATUSES.has(existingTrack.status) ||
+        (!(UPLOADABLE_STATUSES.has(existingTrack.status) || isLateFullRecording) ||
           !UPLOADABLE_STATUSES.has(existingSegment.status))
       ) {
         return NextResponse.json(
