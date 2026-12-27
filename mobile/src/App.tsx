@@ -14,6 +14,7 @@ import {
   View,
 } from "react-native";
 import type { GuestIdentity, LocalRecording } from "./core/contracts";
+import { GuestVisit } from "./core/guest-visit";
 import { RecordingCoordinator } from "./core/recording-coordinator";
 import { RoomHold } from "./core/room-hold";
 import { HttpSessionApi } from "./core/session-api";
@@ -26,7 +27,7 @@ type GuestSession = {
   guest: GuestIdentity;
   coordinator: RecordingCoordinator;
   conversation: LiveKitConversation;
-  ready: boolean;
+  visit: GuestVisit;
   reconciling: boolean;
 };
 
@@ -69,7 +70,7 @@ export default function App() {
 
   async function reconcile() {
     const current = session.current;
-    if (!current?.ready || !canRecord() || current.reconciling) return;
+    if (!current?.visit.ready || !canRecord() || current.reconciling) return;
     current.reconciling = true;
     try {
       const retrying = current.coordinator.needsStartRetry();
@@ -129,7 +130,7 @@ export default function App() {
     // five seconds. New starts use host hints, join/reconnect/resume, or the
     // explicit reconciliation action.
     const timer = setInterval(() => {
-      if (session.current?.coordinator.getState().phase === "recording") void reconcile();
+      if (session.current?.visit.needsRegularCheck()) void reconcile();
     }, 5000);
     // The host sends its start once. If the network failed at that moment, try
     // again soon: every second until it works is missing from the take.
@@ -146,7 +147,7 @@ export default function App() {
       const current = session.current;
       session.current = null;
       if (current) {
-        current.ready = false;
+        current.visit.ready = false;
         void nativeRecording.interruptRecording("Guest screen was released; local audio may be incomplete")
           .then(() => current.coordinator.stopCapture())
           .finally(() => current.conversation.disconnect())
@@ -229,7 +230,7 @@ export default function App() {
         if (alive.current) setPhase(state.phase);
         const recording = state.active ?? lastActive;
         if (state.active) lastActive = state.active;
-        if (current?.ready && recording && state.phase !== "starting") {
+        if (current?.visit.ready && recording && state.phase !== "starting") {
           const status = state.phase === "recording" ? "recording"
             : state.phase === "stopping" ? "finalizing" : "connected";
           void current.conversation.sendControlMessage({
@@ -253,13 +254,13 @@ export default function App() {
       onError: (failure) => { if (alive.current) setError(message(failure)); },
       keepAlive: hold,
     });
+    const visit = new GuestVisit(coordinator, conversation, canRecord);
     conversation.onControlMessage((data, sender) => {
-      if (!current?.ready || !canRecord()) return;
-      void coordinator.handleControl(data, sender).then(refreshBackups).catch((failure) => {
+      void visit.handleControl(data, sender).then(refreshBackups).catch((failure) => {
         if (alive.current) setError(message(failure));
       });
     });
-    current = { api, guest, coordinator, conversation, ready: false, reconciling: false };
+    current = { api, guest, coordinator, conversation, visit, reconciling: false };
     session.current = current;
     try {
       await coordinator.recoverRetained();
@@ -273,13 +274,13 @@ export default function App() {
       // Store no invite token, room JWT, recording token, or cookie in this UI preference.
       await nativeRecording.rememberConnection(JSON.stringify(connection));
       requireJoining();
-      current.ready = true;
+      visit.ready = true;
       setSaved(connection);
       setInviteUrl("");
       setConnected(true);
       await reconcile();
     } catch (failure) {
-      current.ready = false;
+      visit.ready = false;
       try {
         await coordinator.stopCapture();
       } finally {
@@ -294,12 +295,7 @@ export default function App() {
     const current = session.current;
     if (!current) return;
     joinRevision.current += 1;
-    current.ready = false;
-    // Stop and durably retain capture before releasing its borrowed microphone.
-    // A failed physical stop keeps ownership rather than tearing a live recorder down.
-    // Encoding and upload can take minutes and continue after the room is left.
-    await current.coordinator.stopCapture();
-    await current.conversation.disconnect();
+    await current.visit.leave();
     session.current = null;
     setConnected(false);
     setParticipants([]);
