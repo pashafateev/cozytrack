@@ -86,6 +86,14 @@ Recording audio does not need to pass through the app server. The server authori
 - **Tailwind CSS**
 - **Docker Compose** for local LiveKit, Redis, Postgres, MinIO, and tooling
 
+## Experimental native guest client
+
+The separate [mobile prototype](mobile/README.md) targets Android guests joining
+an existing desktop-hosted studio. It is **not production mobile recording
+support**: it is a pilot, tested on one Galaxy A15. See the
+[OpenSpec evidence](openspec/changes/add-mobile-guest-client/evidence.md) before
+building or testing it. The browser studio and host workflow are unchanged.
+
 ## Quick Start
 
 ### Prerequisites
