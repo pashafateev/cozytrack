@@ -92,10 +92,16 @@ jobs:
               /^src\/lib\/upload.*\.ts$/.test(name) ||
               name.startsWith("tests/browser/");
 
+            const touchesMobile = (name) =>
+              name === ".github/workflows/mobile.yml" ||
+              name.startsWith("mobile/") ||
+              name.startsWith("tests/mobile/");
+
             const docsOnly = names.length > 0 && names.every(isDocsOnlyFile);
             const baseline = !docsOnly;
             const serviceIntegration = names.some(touchesServiceIntegration);
             const browserSmoke = names.some(touchesBrowserSmoke);
+            const mobile = names.some(touchesMobile);
             const tier = docsOnly
               ? "docs-only"
               : serviceIntegration && browserSmoke
@@ -116,6 +122,7 @@ jobs:
               `| Baseline validation | ${baseline ? "runs" : "skipped for docs-only changes"} |`,
               `| Browser recording smoke | ${browserSmoke ? "runs" : "skipped"} |`,
               `| Prisma and storage integration | ${serviceIntegration ? "runs" : "skipped"} |`,
+              `| Mobile app | ${mobile ? "runs" : "skipped"} |`,
               "",
               "<details>",
               "<summary>Changed files</summary>",
