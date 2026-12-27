@@ -1905,6 +1905,36 @@ describe("full recording arriving after a rebuild from chunks", () => {
     await expect(stored(sessionId, trackId)).resolves.toEqual(full);
   });
 
+  it("lets only the guest who recorded a failed track send its full recording", async () => {
+    const sessionId = await createSession("Failed track of another guest");
+    const { recordingToken, trackId } = await startUpload(sessionId);
+    // Nothing was uploaded, so recovery fails the track and leaves its segment open.
+    expect((await modules.recoverTrack(trackId)).status).toBe("failed");
+    await modules.db.track.update({
+      where: { id: trackId },
+      data: { participantId: "guest_owner" },
+    });
+    const presignAs = async (headers: Record<string, string>) =>
+      (
+        await modules.presignUpload(
+          postJson(
+            "/api/upload/presign",
+            { sessionId, trackId, partNumber: 9999 },
+            headers,
+          ),
+        )
+      ).status;
+    const other = await guestHeaders(sessionId, "guest_other");
+
+    await expect(presignAs(other)).resolves.toBe(403);
+    await expect(
+      presignAs(await guestHeaders(sessionId, "guest_owner")),
+    ).resolves.toBe(200);
+    await expect(
+      presignAs({ ...other, ...tokenHeader(recordingToken) }),
+    ).resolves.toBe(200);
+  });
+
   it("still lets any guest in the session upload into an open track", async () => {
     const sessionId = await createSession("Open track");
     const { trackId } = await startUpload(sessionId);
