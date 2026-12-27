@@ -82,6 +82,14 @@ export class RecordingCoordinator {
     return { phase: this.phase, active: this.active ? copy(this.active) : null };
   }
 
+  /**
+   * True until the native recorder is known to have stopped. False while only
+   * the stopped recording's details remain unsaved: its audio is on the phone.
+   */
+  mayHoldMicrophone(): boolean {
+    return this.active !== null && this.active.durationMs === undefined;
+  }
+
   private emit(): void {
     try {
       this.deps.onState?.(this.getState());

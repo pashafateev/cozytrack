@@ -284,8 +284,11 @@ export default function App() {
       try {
         await coordinator.stopCapture();
       } finally {
-        await conversation.disconnect();
-        if (session.current === current) session.current = null;
+        try {
+          await conversation.disconnect();
+        } finally {
+          if (session.current === current) session.current = null;
+        }
       }
       throw failure;
     }
@@ -295,12 +298,15 @@ export default function App() {
     const current = session.current;
     if (!current) return;
     joinRevision.current += 1;
-    await current.visit.leave();
+    // Throws only if the guest is still in the room; otherwise the visit is over.
+    const problem = await current.visit.leave();
     session.current = null;
     setConnected(false);
+    setPhase("idle");
     setParticipants([]);
     setConnection("Not connected");
-    await refreshBackups();
+    await refreshBackups().catch((failure: unknown) => { if (!problem) throw failure; });
+    if (problem) throw problem;
   }
 
   return (
