@@ -32,6 +32,11 @@ sleek control that can never change the saved recording.
 - LiveKit drops a stored volume of 0 when a track is re-attached, so a muted
   person must have 0 re-applied after re-attachment.
 
+- Chrome scales the browser's reported level by playback volume, so people below
+  100% are metered from the received track instead.
+- iPhone and iPad browsers ignore playback volume, so the control is not shown
+  there.
+
 ## Approaches
 
 1. **Playback element volume, 0-100% (chosen).** No change to how call audio
