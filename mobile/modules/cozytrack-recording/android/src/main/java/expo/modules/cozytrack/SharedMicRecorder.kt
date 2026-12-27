@@ -194,7 +194,7 @@ class SharedMicRecorder(
         private var attached = false
         private var closed = false
         private var stopping = false
-        @Volatile private var conversion: LiveConversion? = null
+        private val end = TakeEnd()
 
         fun start() {
             writer.execute {
@@ -230,10 +230,10 @@ class SharedMicRecorder(
                     fail("Microphone samples stopped; local recording needs recovery")
                 }
             }, 1, 1, TimeUnit.SECONDS)
-            // Last, and never fatal: the take does not depend on it.
-            conversion = runCatching { LiveConversion(id, directory).also { it.start() } }
+            // Last, and never fatal: the take does not depend on it. A failing capture may
+            // already have closed by now, so the conversion is told at once if it has.
+            runCatching { LiveConversion(id, directory).also { it.start() }.let { end.onReached(it::finish) } }
                 .onFailure { Log.w(TAG, "Could not start converting while recording", it) }
-                .getOrNull()
         }
 
         override fun onData(
@@ -297,8 +297,8 @@ class SharedMicRecorder(
                 "PCM writer did not drain; local files have been retained"
             }
             closed = true
-            // Every sample is on disk now, so the conversion knows where the take ends.
-            conversion?.finish(File(directory, "capture.pcm").length())
+            // Every sample is on disk now, so the conversion can be told where the take ends.
+            end.reached(File(directory, "capture.pcm").length())
         }
     }
 

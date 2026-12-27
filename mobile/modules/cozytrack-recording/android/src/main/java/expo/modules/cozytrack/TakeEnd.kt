@@ -7,9 +7,20 @@ package expo.modules.cozytrack
  * all the same, or it would wait for more samples for ever.
  */
 class TakeEnd {
+    private var byteLength: Long? = null
+    private var listener: ((Long) -> Unit)? = null
+
     /** The capture has closed with this many bytes on disk. */
-    fun reached(byteLength: Long): Unit = TODO()
+    @Synchronized
+    fun reached(byteLength: Long) {
+        this.byteLength = byteLength
+        listener?.invoke(byteLength)
+    }
 
     /** Calls [listener] with the length once the take has ended, at once if it already has. */
-    fun onReached(listener: (Long) -> Unit): Unit = TODO()
+    @Synchronized
+    fun onReached(listener: (Long) -> Unit) {
+        this.listener = listener
+        byteLength?.let(listener)
+    }
 }
