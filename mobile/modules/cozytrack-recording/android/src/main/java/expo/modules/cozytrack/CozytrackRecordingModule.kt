@@ -75,6 +75,7 @@ class CozytrackRecordingModule : Module() {
         }
         AsyncFunction("removeRecording") { id: String ->
             check(!recorder.isActive(id)) { "Cannot discard an active recording" }
+            recorder.stopConverting(id)
             files.remove(id)
         }
         AsyncFunction("holdRoom") Coroutine { ->
