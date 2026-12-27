@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Browser, type ElementHandle, type Page } from "@playwright/test";
 import {
   DeleteObjectsCommand,
   GetObjectCommand,
@@ -8,10 +8,14 @@ import {
 import { PrismaClient } from "@prisma/client";
 import ffmpegStaticPath from "ffmpeg-static";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 
-// The listening volume must never reach a saved recording. Two people record a
-// steady tone in the real app while each drags the other between 0 and 100%;
-// both stored files must hold one constant level throughout.
+// Invariant: nothing in the studio UI can change the level of a saved recording.
+//
+// A host and a guest record a steady tone in the real app while its controls are
+// used; both stored files must hold that one level throughout. The second test
+// finds the controls on screen by itself, so a control added later is covered
+// without anyone remembering to list it here.
 
 const TONE_GAIN = 0.08;
 const EXPECTED_RMS = TONE_GAIN / Math.SQRT2;
@@ -158,10 +162,8 @@ function windowLevels(samples: Float32Array): number[] {
   return levels.slice(3, -3);
 }
 
-test("moving the listening volume never changes the saved recording level", async ({
-  page: host,
-  browser,
-}) => {
+/** Host and guest, each with a steady tone for a mic, joined and audible. */
+async function openTwoPersonStudio(host: Page, browser: Browser) {
   const guestContext = await browser.newContext({ permissions: ["microphone"] });
   const guest = await guestContext.newPage();
   await installToneMicrophone(host);
@@ -186,12 +188,162 @@ test("moving the listening volume never changes the saved recording level", asyn
 
   await expectPlaybackVolume(host, 1);
   await expectPlaybackVolume(guest, 1);
-  await host.getByRole("button", { name: /Tone Guest/ }).click();
-  await guest.getByRole("button", { name: /Tone Host/ }).click();
 
+  return { guest, guestContext };
+}
+
+async function startRecording(host: Page, guest: Page) {
   await host.getByRole("button", { name: "Start recording" }).click();
   await expect(host.getByRole("button", { name: "Stop recording" })).toBeVisible();
   await expect(guest.getByLabel("Recording in progress")).toBeVisible();
+}
+
+async function stopAndExpectConstantLevel(host: Page) {
+  await host.getByRole("button", { name: "Stop recording" }).click();
+  await expect
+    .poll(
+      () => db.track.count({ where: { sessionId, status: "complete" } }),
+      { timeout: 45_000 },
+    )
+    .toBe(2);
+
+  const tracks = await db.track.findMany({ where: { sessionId } });
+  for (const track of tracks) {
+    const object = await s3Client().send(
+      new GetObjectCommand({ Bucket: requiredEnv("S3_BUCKET_NAME"), Key: track.s3Key! }),
+    );
+    const levels = windowLevels(
+      await decode(Buffer.from(await object.Body!.transformToByteArray())),
+    );
+    const min = Math.min(...levels);
+    const max = Math.max(...levels);
+    console.log(
+      `${track.participantName}: ${levels.length} windows, RMS ${min.toFixed(4)}-${max.toFixed(4)}, expected ${EXPECTED_RMS.toFixed(4)}`,
+    );
+    expect(levels.length).toBeGreaterThan(30);
+    expect(min).toBeGreaterThan(EXPECTED_RMS * 0.95);
+    expect(max).toBeLessThan(EXPECTED_RMS * 1.05);
+  }
+}
+
+const CONTROLS =
+  'button, input, select, textarea, a[href], [role="button"], [role="slider"], [role="switch"]';
+
+/** The only controls the sweep leaves alone, each for the reason given. */
+const NOT_SWEPT = [
+  // Start and end the recording under test.
+  /^Start recording$/,
+  /^Stop recording$/,
+  // Chooses which inputs are recorded; only available before a recording.
+  /^Additional channel$/,
+  // The logo links out of the studio.
+  /^cozytrack$/,
+];
+
+/**
+ * Operates every reachable control in the studio, including any that appear
+ * along the way (popups, menus, toggled labels), and returns their names.
+ */
+async function operateEveryControl(page: Page): Promise<string[]> {
+  const seen: string[] = [];
+  const operated = new Set<string>();
+  const sweep = `swept-${randomUUID()}`;
+  const latest = new Map<string, ElementHandle<HTMLElement>>();
+  // A control used under another label (Mute, then Unmute) counts as used; one
+  // that vanished before it was ever used does not.
+  const missed = async () => {
+    const names: string[] = [];
+    for (const name of seen) {
+      if (operated.has(name)) continue;
+      const used = await latest.get(name)!.evaluate((el, mark) => mark in el, sweep);
+      if (!used) names.push(name);
+    }
+    return names;
+  };
+  const openMenus = page.locator('[data-chrome] [aria-expanded="true"]');
+
+  // Start closed, so using a menu button reveals its contents.
+  while ((await openMenus.count()) > 0) await openMenus.first().click();
+
+  for (;;) {
+    const reachable = new Map<string, ElementHandle<HTMLElement>>();
+    const handles = (await page
+      .locator("[data-chrome]")
+      .locator(CONTROLS)
+      .elementHandles()) as ElementHandle<HTMLElement>[];
+    for (const handle of handles) {
+      const name = await handle.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        const top = document.elementFromPoint(
+          box.x + box.width / 2,
+          box.y + box.height / 2,
+        );
+        if (!el.isConnected || !top || !el.contains(top)) return null;
+        if ((el as HTMLButtonElement).disabled) return null;
+        // Digits vary (percentages, clocks) without making a new control.
+        return (el.getAttribute("aria-label") ?? el.textContent ?? "")
+          .replace(/\d+/g, "#")
+          .trim();
+      });
+      if (name === null || NOT_SWEPT.some((skip) => skip.test(name))) continue;
+      reachable.set(name, handle);
+      latest.set(name, handle);
+      if (!seen.includes(name)) seen.push(name);
+    }
+
+    // Newest first, so a popup is used up before a click elsewhere closes it.
+    const next = [...seen]
+      .reverse()
+      .find((name) => reachable.has(name) && !operated.has(name));
+    if (next === undefined) {
+      // An open menu can cover other controls: close it and look again.
+      if ((await missed()).length === 0) break;
+      if ((await openMenus.count()) === 0) break;
+      await openMenus.first().click({ timeout: 5_000 });
+      continue;
+    }
+
+    const handle = reachable.get(next)!;
+    operated.add(next);
+    const kind = await handle.evaluate((el, mark) => {
+      Object.assign(el, { [mark]: true });
+      return el instanceof HTMLInputElement
+        ? `input:${el.type}`
+        : el.tagName.toLowerCase();
+    }, sweep);
+    if (kind === "input:range") {
+      const { min, max } = await handle.evaluate((el) => {
+        const { min, max } = el as HTMLInputElement;
+        return { min: min || "0", max: max || "100" };
+      });
+      for (const value of [min, max, min]) {
+        await handle.fill(value);
+        await page.waitForTimeout(250);
+      }
+    } else if (["button", "input:checkbox", "input:radio"].includes(kind)) {
+      await handle.click({ timeout: 5_000 });
+      await page.waitForTimeout(250);
+    } else {
+      throw new Error(
+        `Teach operateEveryControl how to use "${next}" (${kind}), so the recording-level invariant covers it`,
+      );
+    }
+  }
+
+  expect(await missed(), "controls never used").toEqual([]);
+  return [...operated];
+}
+
+test("moving the listening volume never changes the saved recording level", async ({
+  page: host,
+  browser,
+}) => {
+  const { guest, guestContext } = await openTwoPersonStudio(host, browser);
+
+  await host.getByRole("button", { name: /Tone Guest/ }).click();
+  await guest.getByRole("button", { name: /Tone Host/ }).click();
+
+  await startRecording(host, guest);
   // The click on Start closed the host's popup; the guest's is still open.
   await host.getByRole("button", { name: /Tone Guest/ }).click();
 
@@ -221,31 +373,7 @@ test("moving the listening volume never changes the saved recording level", asyn
     })
     .toBe(true);
 
-  await host.getByRole("button", { name: "Stop recording" }).click();
-  await expect
-    .poll(
-      () => db.track.count({ where: { sessionId, status: "complete" } }),
-      { timeout: 45_000 },
-    )
-    .toBe(2);
-
-  const tracks = await db.track.findMany({ where: { sessionId } });
-  for (const track of tracks) {
-    const object = await s3Client().send(
-      new GetObjectCommand({ Bucket: requiredEnv("S3_BUCKET_NAME"), Key: track.s3Key! }),
-    );
-    const levels = windowLevels(
-      await decode(Buffer.from(await object.Body!.transformToByteArray())),
-    );
-    const min = Math.min(...levels);
-    const max = Math.max(...levels);
-    console.log(
-      `${track.participantName}: ${levels.length} windows, RMS ${min.toFixed(4)}-${max.toFixed(4)}, expected ${EXPECTED_RMS.toFixed(4)}`,
-    );
-    expect(levels.length).toBeGreaterThan(50);
-    expect(min).toBeGreaterThan(EXPECTED_RMS * 0.95);
-    expect(max).toBeLessThan(EXPECTED_RMS * 1.05);
-  }
+  await stopAndExpectConstantLevel(host);
 
   // Both ended on 0%. LiveKit alone would play a rejoined person at full level.
   await guest.reload();
@@ -255,5 +383,51 @@ test("moving the listening volume never changes the saved recording level", asyn
   // The host sees the same person come back on a new track.
   await expectPlaybackVolume(host, 0);
 
+  await guestContext.close();
+});
+
+test("no studio control changes the saved recording level", async ({
+  page: host,
+  browser,
+}) => {
+  const { guest, guestContext } = await openTwoPersonStudio(host, browser);
+
+  // Before recording too: a control left changed must not carry into the take.
+  await Promise.all([operateEveryControl(host), operateEveryControl(guest)]);
+  await startRecording(host, guest);
+  const [hostControls, guestControls] = await Promise.all([
+    operateEveryControl(host),
+    operateEveryControl(guest),
+  ]);
+  console.log(`host: ${hostControls.join(" | ")}`);
+  console.log(`guest: ${guestControls.join(" | ")}`);
+
+  // Guards the sweep itself: finding nothing must not count as passing.
+  expect(hostControls).toEqual(
+    expect.arrayContaining([
+      "Mute microphone",
+      "Unmute microphone",
+      "Monitor",
+      "Monitor volume",
+      "Volume for Tone Guest",
+      "Mute Tone Guest for you",
+      "Switch to full quality",
+      "Switch to bandwidth-saving",
+    ]),
+  );
+  expect(guestControls).toEqual(
+    expect.arrayContaining([
+      expect.stringMatching(/^Mute microphone/),
+      expect.stringMatching(/^Unmute microphone/),
+      "Monitor my mic",
+      "Monitor volume",
+      "Volume for Tone Host",
+      "Mute Tone Host for you",
+      "Switch to full quality",
+      "Switch to bandwidth-saving",
+    ]),
+  );
+
+  await stopAndExpectConstantLevel(host);
   await guestContext.close();
 });

@@ -42,6 +42,6 @@ Nothing in capture, recording or publishing changes.
 - [x] **4. Meters** — `src/lib/received-level.ts`,
   `src/hooks/useRemoteAudioLevels.ts`; test `tests/remote-audio-levels.test.ts`.
   Anyone below 100% keeps a true level bar and clip warning.
-- [x] **5. Recording proof** — `tests/browser/participant-volume.spec.ts`
+- [x] **5. Recording proof** — `tests/browser/recording-level.spec.ts`
   records both people in the real app while the volume moves between 0 and
   100%, then compares decoded levels.

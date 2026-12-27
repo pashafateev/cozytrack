@@ -51,3 +51,6 @@ sleek control that can never change the saved recording.
 - Unit tests for storage, playback volume and the popup in both views.
 - A browser test records while playback volume moves between 0 and 100% and
   checks that the saved audio level does not change.
+- A wider invariant test operates every reachable studio control before and
+  during a recording and checks the same thing. It finds the controls itself, so
+  new ones are covered, and fails on any control it does not know how to use.
