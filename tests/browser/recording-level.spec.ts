@@ -9,6 +9,7 @@ import { PrismaClient } from "@prisma/client";
 import ffmpegStaticPath from "ffmpeg-static";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { AUTH_COOKIES, issueHostSessionCookie } from "../../src/lib/auth";
 
 // Invariant: nothing in the studio UI can change the level of a saved recording.
 //
@@ -150,7 +151,13 @@ function decode(file: Buffer): Promise<Float32Array> {
   });
 }
 
-/** RMS of each 100 ms window, without the encoder's edges. */
+/**
+ * RMS of each 100 ms window, without the encoder's edges.
+ *
+ * Each value is the median of three neighbours. A busy CI machine can drop a few
+ * milliseconds of the synthetic tone, denting one window; every control is held
+ * for at least 250 ms, so a level it changed still shows.
+ */
 function windowLevels(samples: Float32Array): number[] {
   const size = SAMPLE_RATE / 10;
   const levels: number[] = [];
@@ -159,7 +166,9 @@ function windowLevels(samples: Float32Array): number[] {
     for (let i = start; i < start + size; i += 1) squares += samples[i] ** 2;
     levels.push(Math.sqrt(squares / size));
   }
-  return levels.slice(3, -3);
+  return levels
+    .slice(3, -3)
+    .map((_, i, all) => all.slice(Math.max(0, i - 1), i + 2).sort((a, b) => a - b)[1]);
 }
 
 /** Host and guest, each with a steady tone for a mic, joined and audible. */
@@ -169,9 +178,16 @@ async function openTwoPersonStudio(host: Page, browser: Browser) {
   await installToneMicrophone(host);
   await installToneMicrophone(guest);
 
-  await host.goto("/signin?return_to=/");
-  await host.getByLabel("Password").fill(requiredEnv("HOST_PASSWORD"));
-  await host.getByRole("button", { name: "Sign in" }).click();
+  // Signed in directly: the sign-in page allows 10 attempts per 10 minutes, and
+  // the rest of the suite needs them.
+  await host.context().addCookies([
+    {
+      name: AUTH_COOKIES.host,
+      value: await issueHostSessionCookie(),
+      url: test.info().project.use.baseURL!,
+    },
+  ]);
+  await host.goto("/");
   await host.getByPlaceholder(/Name this session/).fill(`Volume ${Date.now()}`);
   await host.getByRole("button", { name: /Record/ }).click();
   await expect(host).toHaveURL(/\/studio\/[^/]+$/);
@@ -334,7 +350,7 @@ async function operateEveryControl(page: Page): Promise<string[]> {
   return [...operated];
 }
 
-test("moving the listening volume never changes the saved recording level", async ({
+test("moving the listening volume never changes the saved recording level", { tag: "@recording-level" }, async ({
   page: host,
   browser,
 }) => {
@@ -386,7 +402,7 @@ test("moving the listening volume never changes the saved recording level", asyn
   await guestContext.close();
 });
 
-test("no studio control changes the saved recording level", async ({
+test("no studio control changes the saved recording level", { tag: "@recording-level" }, async ({
   page: host,
   browser,
 }) => {

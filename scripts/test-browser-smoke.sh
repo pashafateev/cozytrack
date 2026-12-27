@@ -104,4 +104,13 @@ wait_for_tcp 127.0.0.1 7880 LiveKit
 docker compose --profile local-storage --profile tools run --rm minio-mc /scripts/minio-bucket.sh provision
 
 npx prisma db push
-npx playwright test --config playwright.config.ts "$@"
+if [ "$#" -gt 0 ]; then
+  npx playwright test --config playwright.config.ts "$@"
+  exit
+fi
+
+# Two passes, each with a fresh app server. The suite signs in more often than
+# the sign-in limit of 10 per 10 minutes and relies on the dev server resetting
+# that counter as it compiles routes; tests running alongside upset the timing.
+npx playwright test --config playwright.config.ts --grep-invert @recording-level
+npx playwright test --config playwright.config.ts --grep @recording-level
