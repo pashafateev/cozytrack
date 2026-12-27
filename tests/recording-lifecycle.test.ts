@@ -499,6 +499,7 @@ describe("RecordingLifecycleController start", () => {
     expect(h.backupStore.markBackupAvailable).toHaveBeenCalledWith(
       "session-1:segment-host-local-ch-1",
       expect.any(Number),
+      h.recorders[0].stopBlob.size,
     );
     expect(h.backupStore.clearBackup).toHaveBeenCalledWith(
       "session-1:segment-host-local-ch-1",
@@ -670,6 +671,7 @@ describe("RecordingLifecycleController stop", () => {
     expect(h.backupStore.markBackupAvailable).toHaveBeenCalledWith(
       "session-1:segment-primary",
       60_000,
+      h.recorders[0].stopBlob.size,
     );
     const availableIndex = h.log.indexOf(
       "markBackupAvailable:session-1:segment-primary:60000",
@@ -1116,6 +1118,7 @@ describe("RecordingLifecycleController slot durations", () => {
     expect(h.backupStore.markBackupAvailable).toHaveBeenCalledWith(
       "session-1:segment-primary",
       10_000,
+      h.recorders[0].stopBlob.size,
     );
   });
 

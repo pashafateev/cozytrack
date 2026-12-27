@@ -89,6 +89,34 @@ describe("recording backup store", () => {
     });
   });
 
+  it.each([
+    { missing: "first", saved: [1, 2], expected: undefined },
+    { missing: "middle", saved: [0, 2], expected: undefined },
+    { missing: "last", saved: [0, 1], expected: 3 },
+  ])("keeps the local copy when retry is missing the $missing chunk", async ({ saved, expected }) => {
+    const store = new RecordingBackupStore(new MemoryRecordingBackupBackend());
+    const ids = { sessionId: "s", trackId: "t" };
+    const { id } = await store.startBackup({ ...ids, participantName: "A" });
+    for (const chunkIndex of saved) {
+      await store.saveChunk({ ...ids, chunkIndex, chunk: blob(String(chunkIndex)) });
+    }
+    await store.markBackupAvailable(id, 15000, expected);
+    const failed = await store.markBackupFailed(id, new Error("offline"));
+    const requests: string[] = [];
+    await expect(retryLocalRecordingBackupUpload(failed, {
+      backupStore: store,
+      getPresignedUploadUrl: async () => {
+        requests.push("presign");
+        return "https://storage.example/final";
+      },
+      uploadChunk: async () => {},
+      completeUpload: async () => {},
+    })).rejects.toThrow(/incomplete/i);
+    expect(requests).toEqual([]);
+    // Still available to the guest for manual recovery.
+    expect(await (await store.buildRecordingBlob(id)).text()).toBe(saved.join(""));
+  });
+
   it("retries a failed remote upload from local chunks", async () => {
     const store = new RecordingBackupStore(
       new MemoryRecordingBackupBackend(true),
