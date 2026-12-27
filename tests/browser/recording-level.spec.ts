@@ -9,7 +9,7 @@ import { PrismaClient } from "@prisma/client";
 import ffmpegStaticPath from "ffmpeg-static";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { AUTH_COOKIES, issueHostSessionCookie } from "../../src/lib/auth";
+import { signInAsHost } from "./host-sign-in";
 
 // Invariant: nothing in the studio UI can change the level of a saved recording.
 //
@@ -178,15 +178,7 @@ async function openTwoPersonStudio(host: Page, browser: Browser) {
   await installToneMicrophone(host);
   await installToneMicrophone(guest);
 
-  // Signed in directly: the sign-in page allows 10 attempts per 10 minutes, and
-  // the rest of the suite needs them.
-  await host.context().addCookies([
-    {
-      name: AUTH_COOKIES.host,
-      value: await issueHostSessionCookie(),
-      url: test.info().project.use.baseURL!,
-    },
-  ]);
+  await signInAsHost(host);
   await host.goto("/");
   await host.getByPlaceholder(/Name this session/).fill(`Volume ${Date.now()}`);
   await host.getByRole("button", { name: /Record/ }).click();
@@ -350,7 +342,7 @@ async function operateEveryControl(page: Page): Promise<string[]> {
   return [...operated];
 }
 
-test("moving the listening volume never changes the saved recording level", { tag: "@recording-level" }, async ({
+test("moving the listening volume never changes the saved recording level", async ({
   page: host,
   browser,
 }) => {
@@ -402,7 +394,7 @@ test("moving the listening volume never changes the saved recording level", { ta
   await guestContext.close();
 });
 
-test("no studio control changes the saved recording level", { tag: "@recording-level" }, async ({
+test("no studio control changes the saved recording level", async ({
   page: host,
   browser,
 }) => {
