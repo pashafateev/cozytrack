@@ -1,3 +1,5 @@
+import type { RecordingSender } from "./recording-sender";
+
 /** Platform-neutral guest protocol. Native adapters own cookies, files and audio. */
 export type GuestIdentity = {
   role: "guest";
@@ -103,6 +105,8 @@ export type LocalRecording = {
   finalUploaded?: boolean;
   /** Capture was truncated/faulted; only explicit retry may transfer it. */
   interrupted?: boolean;
+  /** The studio refused it, as `error` says; only explicit retry sends it again. */
+  refused?: boolean;
 };
 
 export interface LocalRecordingStore {
@@ -191,7 +195,13 @@ export type RecordingCoordinatorDeps = {
   recorder: LocalRecorder;
   store: LocalRecordingStore;
   uploadFile: UploadFile;
-  /** Share across visits: an upload can outlive the room session that began it. */
+  /**
+   * Sends and recovers finished recordings. The app passes its one sender, which
+   * outlives the visit. Without it the coordinator builds its own from store,
+   * recorder, uploadFile, sessionApi and uploads; that one never sends unasked.
+   */
+  sender?: RecordingSender;
+  /** For a coordinator's own sender: share across visits that share a store. */
   uploads?: Map<string, Promise<void>>;
   /** Must generate a fresh UUID for each capture attempt. */
   generateId(): string;

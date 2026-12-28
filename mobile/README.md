@@ -13,7 +13,9 @@ finalizes the session. This client only joins an existing session as a guest. It
 has no host login, Record, take mutation, invite creation, or session-finalize API.
 
 - `src/core/` is DOM-free TypeScript: guest HTTP/control contracts, authoritative
-  state reconciliation, local lifecycle, and explicit upload recovery.
+  state reconciliation, and the local capture lifecycle (`RecordingCoordinator`,
+  one per visit to a room). `RecordingSender`, one for the app's lifetime, owns
+  every finished recording: it recovers and uploads them with or without a room.
 - `src/native/conversation.ts` owns one user-provided WebRTC microphone source and
   lends its publication to LiveKit. Network publication teardown must not stop
   that source. Physical Android capture continuity remains a device test.
@@ -27,8 +29,9 @@ has no host login, Record, take mutation, invite creation, or session-finalize A
   codec absence, stalled callbacks, queue overflow, and final sync failures
   interrupt recording instead of silently declaring success.
 - Local PCM, final media, identifiers, and the upload-scoped capability remain
-  until verified server completion or explicit discard. Interrupted files require
-  an explicit recovery action. Startup recovery never automatically uploads.
+  until verified server completion or explicit discard. Finished recordings are
+  uploaded automatically, also after a restart. Interrupted files are only
+  uploaded when the guest asks.
 - The native HTTP adapter keeps HTTP-only guest cookies out of JavaScript, stores
   them privately without OS backup, rejects API redirects/foreign origins, and
   uses a separate cookie-free client for presigned file PUTs.
@@ -117,7 +120,8 @@ Expo Go cannot load this custom native module.
    another app. The app polls authoritative take state in addition to receiving room controls, so a missed control is not its sole lifecycle authority.
 5. Leave the room using the client control. Local capture is finalized/retained
    before its shared microphone is released. A failed transfer retains local
-   recovery state; it must not be mistaken for a complete participant track.
+   recovery state and is tried again (see "Sending recordings" below); it must
+   not be mistaken for a complete participant track.
 
 For local Android testing only, generate a debug build with
 `COZYTRACK_MOBILE_DEV_HTTP=1 npm run prebuild:android`. Both API and LiveKit permit
@@ -145,15 +149,13 @@ not extend upload authorization indefinitely.
   [issue 230](https://github.com/pashafateev/cozytrack/issues/230).
 - The conversion does not hold up anything else: the host can start another take
   meanwhile, and leaving the room turns the microphone off at once. After leaving,
-  a "Sending your recording" notification stays until the audio is sent. Closing
-  the app before then keeps the audio on the phone for a manual retry.
+  a "Sending your recording" notification stays until that attempt has succeeded
+  or failed. Closing the app before then keeps the audio on the phone; it is
+  sent the next time the app is opened.
 - Server recovery can mark a quiet track failed before this client uploads its
   retained media. The server still accepts the full recording afterwards, unless
   the session's files were purged. The phone must be running against a server
   that includes that change.
-- A recording's upload token lasts 12 hours. After that, a retry uses the guest's
-  current sign-in for the same session. If that has expired too, join again with
-  a fresh invite before retrying.
 - While the guest is in a room, a microphone foreground service and its "Connected
   to the studio" notification keep recording and the connection going with the
   phone locked or another app open. Verified on one Galaxy A15 only, in takes
@@ -176,6 +178,59 @@ not extend upload authorization indefinitely.
 - Uninstalling/clearing app data deletes the only local copy of any unuploaded
   recording. No OS backup, audio export/share feature, or app-store release is
   included.
+
+### Sending recordings
+
+None of this has been run on a phone yet; it is covered by the core tests in
+`tests/mobile/recording-sender.test.ts` only.
+
+- Sending does not need the room, the call, or microphone permission. One
+  sender runs for as long as the app is open. It starts when the app starts, and
+  is woken when the app returns to the front, the room reconnects, the guest
+  signs in, and the guest leaves the room.
+- Each time it starts or is woken it first recovers what a closed app left
+  behind, then sends every finished recording. A recording is never sent twice
+  at once: Retry during an automatic attempt joins that attempt.
+- The phone keeps its copy until the server confirms the recording is complete
+  and the answer names this recording's track, session, take and participant.
+- A failed attempt is repeated after 5 s, 15 s, 45 s, 2 min, and then every
+  5 min, for at most 12 attempts per recording. This covers a lost connection, a
+  busy server (5xx, 408, 429), and failures on the phone such as conversion.
+  After the 12th the recording waits until the sender is woken or the guest
+  presses Retry; either starts the count again. Nothing is counted across
+  restarts.
+- Automatic attempts only happen while the app is running. Android pauses the
+  app's timers in the background unless the guest is in a room, so a recording
+  that failed after leaving is tried again when the app is back in front.
+- **Retry** works without joining a room, as long as the phone is still set up
+  for the recording's server, which is the last one the guest joined. A
+  recording made on another server waits, without using up attempts, until the
+  guest joins a session on that server again.
+- **Expired sign-in.** A recording's upload token lasts 12 hours. After that the
+  guest's sign-in for the same session is used. If that has expired too (401),
+  the app tells the guest to join the session again with a fresh invite, and
+  stops trying that recording by itself until the guest has signed in again or
+  the app is restarted. Retry stays available.
+- **Refused by the studio** (403, 404, 409, or another 4xx). The recording is
+  kept, marked as refused, and not sent again automatically, also after a
+  restart. Retry may still try.
+- **Refused because the take is already complete or closed** (409 when asking for
+  an upload link). The studio may already have the audio: this happens when
+  storage accepted the upload, the phone never got the answer, and server
+  recovery then completed the segment. The same answer is given when the take
+  was completed without this recording. The phone cannot tell the two apart:
+  `/api/upload/complete` marks a segment complete whether or not its audio
+  arrived, and reports the whole track, so asking it would not confirm anything
+  and could lead the phone to delete the only copy. The phone therefore keeps
+  the recording, says the studio may already have it, and leaves the decision to
+  discard it to the guest.
+- **Cut-short recordings** (the app was closed during a take, capture was
+  interrupted, or the app had to measure the audio itself) may be incomplete.
+  They are only sent when the guest presses Retry, and are not retried
+  automatically if that attempt fails. Whether they should be sent
+  automatically is undecided; see
+  [issue 234](https://github.com/pashafateev/cozytrack/issues/234).
+- Discard is refused while a recording is being sent or captured.
 
 Device checks and their results are tracked in the OpenSpec
 evidence document. Keep the change open; do not archive it as implemented.

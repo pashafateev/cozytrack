@@ -16,6 +16,7 @@ import {
 import type { GuestIdentity, LocalRecording } from "./core/contracts";
 import { GuestVisit } from "./core/guest-visit";
 import { RecordingCoordinator } from "./core/recording-coordinator";
+import { RecordingSender } from "./core/recording-sender";
 import { RoomHold } from "./core/room-hold";
 import { HttpSessionApi } from "./core/session-api";
 import { LiveKitConversation } from "./native/conversation";
@@ -57,15 +58,34 @@ export default function App() {
   const acting = useRef(false);
   const foreground = useRef(AppState.currentState === "active");
   const alive = useRef(true);
-  // Outlives a visit to the room: a take may still be on its way after leaving.
-  const uploads = useRef(new Map<string, Promise<void>>()).current;
-  const hold = useRef(new RoomHold(nativeRecording, uploads)).current;
+  // The server the native HTTP client is set up for. It serves one at a time.
+  const server = useRef<HttpSessionApi | null>(null);
+  const startup = useRef<Promise<void>>(Promise.resolve());
+  // One for the app's lifetime: recordings are sent with or without a room.
+  const [sender] = useState(() => new RecordingSender({
+    store: localRecordingStore,
+    recorder: localRecorder,
+    uploadFile: (id, url) => nativeRecording.uploadRecording(id, url),
+    apiFor: (requested) => server.current?.origin === requested ? server.current : null,
+    capturing: () => session.current?.coordinator.liveCapture() ?? null,
+    onChange: () => { void refreshBackups().catch(() => { /* Shown again on the next change. */ }); },
+    onError: (failure) => { if (alive.current) setError(message(failure)); },
+  }));
+  const hold = useRef(new RoomHold(nativeRecording, sender.inFlight)).current;
   // Once in a room, Android lets the app keep recording off screen.
   const canRecord = () => foreground.current || nativeRecording.isRoomHeld();
 
   async function refreshBackups() {
     const recordings = await localRecordingStore.list();
     if (alive.current) setBackups(recordings);
+  }
+
+  /** Recordings made on another server wait until the phone is set up for it again. */
+  async function configureServer(value: string): Promise<HttpSessionApi> {
+    const api = new HttpSessionApi({ origin: value, fetch: nativeFetch, allowInsecureDevelopment: __DEV__ });
+    await nativeRecording.configureApi(api.origin, __DEV__);
+    server.current = api;
+    return api;
   }
 
   async function reconcile() {
@@ -94,19 +114,23 @@ export default function App() {
 
   useEffect(() => {
     alive.current = true;
-    void (async () => {
+    startup.current = (async () => {
       try {
         await refreshBackups();
         const json = await nativeRecording.getConnection();
-        if (!json || !alive.current) return;
-        const value = JSON.parse(json) as SavedConnection;
-        setSaved(value);
-        setOrigin(value.origin);
-        setLivekitUrl(value.livekitUrl);
-        setName(value.name);
+        if (json && alive.current) {
+          const value = JSON.parse(json) as SavedConnection;
+          setSaved(value);
+          setOrigin(value.origin);
+          setLivekitUrl(value.livekitUrl);
+          setName(value.name);
+          await configureServer(value.origin);
+        }
       } catch (failure) {
         if (alive.current) setError(message(failure));
       }
+      // Recordings kept from earlier are sent now: no room or microphone is needed.
+      if (alive.current) await sender.start();
     })();
     const nativeErrors = nativeRecording.addListener("onRecordingError", ({ id, message: reason }) => {
       if (session.current?.coordinator.getState().active?.id !== id) return;
@@ -119,6 +143,7 @@ export default function App() {
       foreground.current = state === "active";
       if (foreground.current) {
         void reconcile();
+        void sender.wake();
       } else if (!canRecord()) {
         void stopInterrupted("App left the foreground; local audio may be incomplete").catch((failure) => {
           if (alive.current) setError(message(failure));
@@ -139,6 +164,7 @@ export default function App() {
     }, 2000);
     return () => {
       alive.current = false;
+      sender.stop();
       joinRevision.current += 1;
       clearInterval(timer);
       clearInterval(startRetry);
@@ -183,6 +209,7 @@ export default function App() {
 
   async function join() {
     if (session.current) throw new Error("Leave the current guest session first");
+    await startup.current;
     const revision = ++joinRevision.current;
     const requireJoining = () => {
       if (!alive.current || !foreground.current || revision !== joinRevision.current) {
@@ -202,8 +229,7 @@ export default function App() {
       await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
       requireJoining();
     }
-    const api = new HttpSessionApi({ origin: origin.trim(), fetch: nativeFetch, allowInsecureDevelopment: __DEV__ });
-    await nativeRecording.configureApi(api.origin, __DEV__);
+    const api = await configureServer(origin.trim());
     requireJoining();
     const guest = inviteUrl.trim()
       ? await api.acceptInvite(inviteUrl.trim(), name.trim())
@@ -212,6 +238,8 @@ export default function App() {
         : null;
     requireJoining();
     if (!guest) throw new Error("Paste a guest invite for this server to join");
+    // Recordings that waited for this server, or for a valid sign-in, can go now.
+    void sender.wake({ signedIn: true });
 
     let current: GuestSession | null = null;
     let lastActive: LocalRecording | null = null;
@@ -221,11 +249,11 @@ export default function App() {
       recorder: localRecorder,
       store: localRecordingStore,
       uploadFile: (id, url) => nativeRecording.uploadRecording(id, url),
-      uploads,
+      sender,
       generateId: () => nativeRecording.createId(),
       onState: (state) => {
         void refreshBackups().catch(() => { /* Shown again on the next change. */ });
-        // An upload from an earlier visit still reports here; the room is not its own.
+        // A visit that is over no longer speaks for the room.
         if (session.current?.coordinator !== coordinator) return;
         if (alive.current) setPhase(state.phase);
         const recording = state.active ?? lastActive;
@@ -248,7 +276,10 @@ export default function App() {
     const conversation = new LiveKitConversation({
       onConnection: (state) => {
         if (alive.current) setConnection(state);
-        if (state === "connected") void reconcile();
+        if (state === "connected") {
+          void reconcile();
+          void sender.wake();
+        }
       },
       onParticipants: (names) => { if (alive.current) setParticipants(names); },
       onError: (failure) => { if (alive.current) setError(message(failure)); },
@@ -305,6 +336,8 @@ export default function App() {
     setPhase("idle");
     setParticipants([]);
     setConnection("Not connected");
+    // Also recovers a take whose details could not be saved on the way out.
+    void sender.wake();
     await refreshBackups().catch((failure: unknown) => { if (!problem) throw failure; });
     if (problem) throw problem;
   }
@@ -350,36 +383,36 @@ export default function App() {
         {busy && <Text accessibilityLiveRegion="polite">Working… local recordings are retained until verified complete.</Text>}
         {error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
         <Text style={styles.heading}>Local recovery</Text>
-        <Text>Interrupted recordings may be incomplete. Recovery is explicit; it does not restart or stop the host's take.</Text>
+        <Text>
+          Finished recordings are sent to the studio automatically, also after you leave the room.
+          A recording that was cut short may be incomplete and is only sent when you press Retry.
+        </Text>
         {backups.length === 0 && <Text>No retained local recordings.</Text>}
-        {backups.map((backup) => (
-          <View key={backup.id} style={styles.section}>
-            <Text>{backup.identity.participantName} — {backup.identity.sessionId.slice(0, 8)}</Text>
-            <Text>{backup.identity.origin} · {backup.state}{backup.interrupted ? " · interrupted" : ""}</Text>
-            {backup.state === "uploading" && <Text>Sending to the studio. Keep the app open until this disappears.</Text>}
-            <Text selectable>Local recovery ID: {backup.id}</Text>
-            {backup.error && <Text style={styles.error}>{backup.error}</Text>}
-            <Button title="Retry retained recording upload"
-              disabled={busy || backup.state === "uploading" || !connected || session.current?.api.origin !== backup.identity.origin || phase !== "idle"}
-              onPress={() => Alert.alert("Upload retained audio?", "An interrupted recording may be incomplete. Keep your local copy until transfer is verified.", [
-                { text: "Cancel", style: "cancel" },
-                // Not run(): that would disable Leave until the upload settles.
-                { text: "Retry upload", onPress: () => {
-                  void session.current?.coordinator.retryUpload(backup.id).catch(() => { /* Reported by onError. */ });
-                } },
-              ])} />
-            <Button title="Discard local copy" disabled={busy || backup.state === "uploading" || phase !== "idle"}
-              onPress={() => Alert.alert("Permanently discard local audio?", "This removes the only local recovery copy. It cannot be undone.", [
-                { text: "Cancel", style: "cancel" },
-                { text: "Discard", style: "destructive", onPress: () => void run(async () => {
-                  if (uploads.has(backup.id)) throw new Error("Cannot discard a recording that is being sent");
-                  if (session.current) await session.current.coordinator.discard(backup.id);
-                  else await localRecordingStore.remove(backup.id);
-                  await refreshBackups();
-                }) },
-              ])} />
-          </View>
-        ))}
+        {backups.map((backup) => {
+          const outlook = sender.describe(backup);
+          return (
+            <View key={backup.id} style={styles.section}>
+              <Text>{backup.identity.participantName} — {backup.identity.sessionId.slice(0, 8)}</Text>
+              <Text>{backup.identity.origin} · {backup.state}{backup.interrupted ? " · interrupted" : ""}</Text>
+              <Text selectable>Local recovery ID: {backup.id}</Text>
+              {backup.error && <Text style={styles.error}>{backup.error}</Text>}
+              {outlook.note && <Text>{outlook.note}</Text>}
+              <Button title="Retry retained recording upload" disabled={busy || !outlook.canSend}
+                onPress={() => Alert.alert("Upload retained audio?", "An interrupted recording may be incomplete. Keep your local copy until transfer is verified.", [
+                  { text: "Cancel", style: "cancel" },
+                  // Not run(): that would disable Join and Leave until the upload settles.
+                  { text: "Retry upload", onPress: () => {
+                    void sender.send(backup.id).catch(() => { /* Reported by onError. */ });
+                  } },
+                ])} />
+              <Button title="Discard local copy" disabled={busy || !outlook.canDiscard}
+                onPress={() => Alert.alert("Permanently discard local audio?", "This removes the only local recovery copy. It cannot be undone.", [
+                  { text: "Cancel", style: "cancel" },
+                  { text: "Discard", style: "destructive", onPress: () => void run(() => sender.discard(backup.id)) },
+                ])} />
+            </View>
+          );
+        })}
       </ScrollView>
     </SafeAreaView>
   );
