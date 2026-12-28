@@ -7,6 +7,7 @@ import type {
   RecordingState,
 } from "../../mobile/src/core/contracts";
 import { RecordingCoordinator } from "../../mobile/src/core/recording-coordinator";
+import { RecordingSender } from "../../mobile/src/core/recording-sender";
 
 export const origin = "https://studio.example";
 export const guest: GuestIdentity = {
@@ -48,7 +49,8 @@ function clone(recording: LocalRecording): LocalRecording {
   return { ...recording, identity: { ...recording.identity } };
 }
 
-export function harness(initial: LocalRecording[] = []) {
+/** The phone's store and files, and a studio's API, with no coordinator or room. */
+function doubles(initial: LocalRecording[]) {
   const events: string[] = [];
   const recordings = new Map(initial.map((recording) => [recording.id, clone(recording)]));
   const store = {
@@ -110,6 +112,11 @@ export function harness(initial: LocalRecording[] = []) {
     }),
   };
   const uploadFile = vi.fn(async (_id: string, _url: string) => { events.push("native:put"); });
+  return { events, recordings, store, recorder, sessionApi, uploadFile };
+}
+
+export function harness(initial: LocalRecording[] = []) {
+  const { events, recordings, store, recorder, sessionApi, uploadFile } = doubles(initial);
   let nextId = 100;
   const generateId = vi.fn(() => uuid(nextId++));
   const onState = vi.fn();
@@ -128,4 +135,39 @@ export async function ready(initial: LocalRecording[] = []) {
   await result.coordinator.recoverRetained();
   result.events.length = 0;
   return result;
+}
+
+export const otherOrigin = "https://other.example";
+
+/**
+ * A sender on its own: no coordinator, no room, no guest identity. `server.api`
+ * is the studio the phone is configured for, and `live.capture` what a room
+ * would be recording.
+ */
+export function sending(initial: LocalRecording[] = []) {
+  const parts = doubles(initial);
+  const server: { api: typeof parts.sessionApi | null } = { api: parts.sessionApi };
+  const live: { capture: { id: string; takeId: string } | null } = { capture: null };
+  const onChange = vi.fn();
+  const onError = vi.fn();
+  const sender = new RecordingSender({
+    store: parts.store,
+    recorder: parts.recorder,
+    uploadFile: parts.uploadFile,
+    apiFor: (requested) => server.api?.origin === requested ? server.api : null,
+    capturing: () => live.capture,
+    // Looked up when called, so a test's fake timers apply.
+    timers: {
+      setTimeout: (run, ms) => setTimeout(run, ms),
+      clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    },
+    onChange,
+    onError,
+  });
+  return { ...parts, sender, server, live, onChange, onError };
+}
+
+/** Lets every promise that is ready run, without moving a fake clock. */
+export function settle(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
