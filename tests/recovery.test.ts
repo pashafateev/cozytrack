@@ -12,6 +12,7 @@ type Track = {
   status: string;
   durationMs: number | null;
   partial: boolean;
+  audioRevision?: number;
 };
 
 type TrackSegment = {
@@ -37,6 +38,11 @@ function putS3(key: string, bytes: Uint8Array, lastModified?: Date) {
 
 vi.mock("@/lib/db", () => ({
   db: {
+    // withSessionLock runs its callback inside db.$transaction.
+    $executeRaw: async () => 0,
+    async $transaction(fn: (tx: unknown) => unknown) {
+      return fn(this);
+    },
     track: {
       findMany: vi.fn(
         async ({ where: { takeId } }: { where: { takeId: string } }) =>
@@ -92,7 +98,7 @@ vi.mock("@/lib/db", () => ({
           where: {
             id: string;
             status?: string | { not?: string };
-            segments?: { none: { segmentIndex: { gt: number } } };
+            audioRevision?: number;
           };
           data: Partial<Track>;
         }) => {
@@ -111,18 +117,21 @@ vi.mock("@/lib/db", () => ({
           ) {
             return { count: 0 };
           }
-          const noneGt = where.segments?.none.segmentIndex.gt;
           if (
-            noneGt !== undefined &&
-            Array.from(segmentStore.values()).some(
-              (segment) =>
-                segment.trackId === where.id &&
-                segment.segmentIndex > noneGt,
-            )
+            "audioRevision" in where &&
+            existing.audioRevision !== where.audioRevision
           ) {
             return { count: 0 };
           }
-          trackStore.set(where.id, { ...existing, ...data });
+          const raised = data.audioRevision as unknown as
+            | { increment: number }
+            | undefined;
+          trackStore.set(where.id, {
+            ...existing,
+            ...data,
+            audioRevision:
+              (existing.audioRevision ?? 0) + (raised?.increment ?? 0),
+          });
           return { count: 1 };
         },
       ),
@@ -262,6 +271,9 @@ vi.mock("@/lib/s3", () => ({
     if (!bytes) throw new Error(`missing object ${key}`);
     return bytes;
   }),
+  newTrackBuildKey: (sessionId: string, trackId: string) =>
+    `sessions/${sessionId}/tracks/${trackId}/builds/new.webm`,
+  deleteObject: vi.fn(async () => undefined),
   putObjectBytes: vi.fn(async (key: string, bytes: Uint8Array) => {
     s3Objects.set(key, bytes);
     s3Timestamps.set(key, new Date());
@@ -278,7 +290,11 @@ import {
   recoverStoppedTakeTracks,
   recoverTrack,
 } from "@/lib/recovery";
-import { putObjectBytes } from "@/lib/s3";
+import {
+  listTrackChunkParts,
+  listTrackSegmentChunkParts,
+  putObjectBytes,
+} from "@/lib/s3";
 
 beforeEach(() => {
   trackStore.clear();
@@ -474,6 +490,35 @@ describe("recoverTrack", () => {
     expect(s3Objects.has("sessions/s1/tracks/t1/0.webm")).toBe(true);
     expect(s3Objects.has("sessions/s1/tracks/t1/1.webm")).toBe(true);
     expect(s3Objects.has("sessions/s1/tracks/t1/3.webm")).toBe(true);
+  });
+
+  it("does not fail a track that was published while it looked for chunks", async () => {
+    seedTrack();
+    vi.mocked(listTrackChunkParts).mockImplementationOnce(async () => {
+      const track = trackStore.get("t1")!;
+      trackStore.set("t1", { ...track, status: "complete", audioRevision: 1 });
+      return [];
+    });
+
+    const result = await recoverTrack("t1");
+
+    expect(trackStore.get("t1")?.status).toBe("complete");
+    expect(result).toMatchObject({ outcome: "already_complete", status: "complete" });
+  });
+
+  it("does not fail a track over oversized chunks once its audio changed", async () => {
+    seedTrack();
+    seedSegment({ id: "t1", segmentIndex: 0, status: "recording" });
+    vi.mocked(listTrackSegmentChunkParts).mockImplementationOnce(async () => {
+      const track = trackStore.get("t1")!;
+      trackStore.set("t1", { ...track, status: "recording", audioRevision: 1 });
+      return [{ partNumber: 0, key: "0.webm", size: 2000 }];
+    });
+
+    const result = await recoverTrack("t1", { maxStitchBytes: 1000 });
+
+    expect(trackStore.get("t1")?.status).toBe("recording");
+    expect(result).toMatchObject({ outcome: "skipped_active", status: "recording" });
   });
 
   it("marks track failed when nothing exists in S3", async () => {

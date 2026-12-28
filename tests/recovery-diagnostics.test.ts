@@ -14,12 +14,14 @@ const state = vi.hoisted(() => ({
   materializationError: null as Error | null,
 }));
 vi.mock("@/lib/db", () => ({ db: {
+  $executeRaw: async () => 0,
+  async $transaction(fn: (tx: unknown) => unknown) { return fn(this); },
   track: {
     findUnique: async () => ({ ...state.track }),
     findMany: async () => [{ ...state.track, segments: state.segments }],
     update: async ({ data }: { data: object }) => Object.assign(state.track, data),
-    updateMany: async ({ where, data }: { where: { status: string }; data: object }) => {
-      if (where.status !== state.track.status) return { count: 0 };
+    updateMany: async ({ where, data }: { where: { status?: string | { not: string } }; data: object }) => {
+      if (typeof where.status === "string" && where.status !== state.track.status) return { count: 0 };
       Object.assign(state.track, data);
       return { count: 1 };
     },

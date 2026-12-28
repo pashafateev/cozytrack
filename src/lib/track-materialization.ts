@@ -4,17 +4,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import ffmpegStaticPath from "ffmpeg-static";
+import {
+  BUILD_STATE_SELECT,
+  isBuildOwed,
+  markTrackFailed,
+} from "@/lib/audio-revision";
 import { db } from "@/lib/db";
 import {
+  deleteObject,
   getObjectBytes,
+  newTrackBuildKey,
   putObjectBytes,
-  trackRecordingKey,
   trackSegmentFullRecordingKey,
   trackSegmentRecordingExists,
   trackSegmentRecordingKey,
   trackSegmentSourceRecordingExists,
   trackSegmentSourceRecordingKey,
 } from "@/lib/s3";
+import { withSessionLock } from "@/lib/session-lock";
 
 const execFileAsync = promisify(execFile);
 
@@ -55,45 +62,27 @@ export type MaterializeTrackDeps = {
   skipMissingSegments?: boolean;
 };
 
-async function segmentRecordingKeys(
+/** Where a segment's audio is stored, or null if there is none. */
+async function findSegmentAudio(
   sessionId: string,
   trackId: string,
-  segments: CompletedSegment[],
-  deps: Required<
-    Pick<MaterializeTrackDeps, "readObjectBytes" | "writeObjectBytes">
-  >,
-): Promise<string[]> {
-  const keys: string[] = [];
-  for (const segment of segments) {
-    if (segment.fullRecordingReceivedAt) {
-      keys.push(trackSegmentFullRecordingKey(sessionId, trackId, segment.id));
-      continue;
-    }
-    if (segment.id !== trackId) {
-      keys.push(trackSegmentRecordingKey(sessionId, trackId, segment.id));
-      continue;
-    }
-
-    const sourceKey = trackSegmentSourceRecordingKey(
-      sessionId,
-      trackId,
-      segment.id,
-    );
-    if (
-      !(await trackSegmentSourceRecordingExists(sessionId, trackId, segment.id))
-    ) {
-      // The default segment originally uploads to the logical output key.
-      // Preserve that raw source before remuxing overwrites the logical file.
-      await deps.writeObjectBytes(
-        sourceKey,
-        await deps.readObjectBytes(
-          trackSegmentRecordingKey(sessionId, trackId, segment.id),
-        ),
-      );
-    }
-    keys.push(sourceKey);
+  segment: CompletedSegment,
+): Promise<string | null> {
+  if (segment.fullRecordingReceivedAt) {
+    return trackSegmentFullRecordingKey(sessionId, trackId, segment.id);
   }
-  return keys;
+  // The first segment uploads to recording.webm. On tracks joined before
+  // issue #232 that file is the joined track and the upload was set aside at
+  // the source key, which is also where recovery puts a segment it stitched.
+  if (
+    segment.id === trackId &&
+    (await trackSegmentSourceRecordingExists(sessionId, trackId, segment.id))
+  ) {
+    return trackSegmentSourceRecordingKey(sessionId, trackId, segment.id);
+  }
+  return (await trackSegmentRecordingExists(sessionId, trackId, segment.id))
+    ? trackSegmentRecordingKey(sessionId, trackId, segment.id)
+    : null;
 }
 
 function totalDurationMs(segments: CompletedSegment[]): number | null {
@@ -153,265 +142,233 @@ async function remuxWebmSegments(
   }
 }
 
-async function markTrackFailed(input: {
+/**
+ * Moves the track to a finished build, with everything that describes it, in
+ * one step. Refused, changing nothing, if a segment started or changed since
+ * the build read them, or if the session's files were purged.
+ */
+async function publish(input: {
+  sessionId: string;
   trackId: string;
-  currentS3Key: string;
-  finalKey: string;
-  segmentCount: number;
-  latestSegmentIndex: number;
-}): Promise<MaterializationResult> {
-  const { trackId, currentS3Key, finalKey, segmentCount, latestSegmentIndex } =
-    input;
-  const updated = await db.track.updateMany({
-    where: {
-      id: trackId,
-      status: { not: "complete" },
-      segments: {
-        none: { segmentIndex: { gt: latestSegmentIndex } },
+  audioRevision: number;
+  s3Key: string;
+  durationMs: number | null;
+  newlyPartial: boolean;
+  usedSegments: CompletedSegment[];
+  everySegmentUsed: boolean;
+}): Promise<boolean> {
+  const { sessionId, trackId, audioRevision } = input;
+  return await withSessionLock(sessionId, async (tx) => {
+    const published = await tx.track.updateMany({
+      where: { id: trackId, audioRevision, s3PurgedAt: null },
+      data: {
+        status: "complete",
+        s3Key: input.s3Key,
+        durationMs: input.durationMs,
+        publishedRevision: audioRevision,
+        // Never write false here: that would drop a marker set by recovery.
+        ...(input.newlyPartial ? { partial: true } : {}),
       },
-    },
-    data: { status: "failed" },
-  });
+    });
+    if (published.count === 0) return false;
 
-  if (updated.count === 0) {
-    return {
-      trackId,
-      status: "superseded",
-      s3Key: currentS3Key,
-      segmentCount,
-      durationMs: null,
-    };
+    const received = input.usedSegments
+      .filter((segment) => segment.fullRecordingReceivedAt)
+      .map((segment) => segment.id);
+    if (received.length === 0) return true;
+    // Only now do these segments' full recordings replace the rebuilt audio.
+    const replaced = await tx.trackSegment.updateMany({
+      where: { id: { in: received }, recoveredFromChunks: true },
+      data: { recoveredFromChunks: false },
+    });
+    if (replaced.count === 0) return true;
+    // A gap in these segments is filled. Another segment that was rebuilt, or
+    // that never delivered its audio, still leaves the track incomplete.
+    if (input.everySegmentUsed) {
+      await tx.track.updateMany({
+        where: {
+          id: trackId,
+          partial: true,
+          segments: { every: { status: "complete", recoveredFromChunks: false } },
+        },
+        data: { partial: false },
+      });
+    }
+    await tx.track.updateMany({
+      where: { id: trackId, session: { status: "ready" } },
+      data: { replacedAfterFinalizeAt: new Date() },
+    });
+    return true;
+  });
+}
+
+async function discardBuild(key: string): Promise<void> {
+  try {
+    await deleteObject(key);
+  } catch (error) {
+    // Nothing refers to it, and purging the session removes it.
+    console.error(`[materialize] could not delete unused build ${key}:`, error);
   }
-
-  return {
-    trackId,
-    status: "failed",
-    s3Key: finalKey,
-    segmentCount,
-    durationMs: null,
-  };
 }
 
-async function markTrackFailedIfNoSegments(
-  trackId: string,
-  currentS3Key: string,
-  finalKey: string,
-  latestSegmentIndex: number,
-): Promise<MaterializationResult> {
-  return await markTrackFailed({
-    trackId,
-    currentS3Key,
-    finalKey,
-    segmentCount: 0,
-    latestSegmentIndex,
-  });
-}
+// How often to start over when segments keep changing during the build.
+const MAX_BUILD_ATTEMPTS = 3;
 
+/**
+ * Builds the track's audio from its segments and publishes it.
+ *
+ * - complete: the track has audio built from its current segments.
+ * - pending: the newest segment has not delivered its audio yet.
+ * - failed: the segments could not be built. A track that already had audio
+ *   keeps it, and stays owed a build.
+ * - superseded: the track changed meanwhile and somebody else will finish it.
+ */
 export async function materializeTrack(
   trackId: string,
   deps: MaterializeTrackDeps = {},
 ): Promise<MaterializationResult> {
-  const track = await db.track.findUnique({
-    where: { id: trackId },
-    select: {
-      id: true,
-      sessionId: true,
-      s3Key: true,
-    },
-  });
+  let latestSegmentId: string | undefined;
 
-  if (!track) {
-    throw new Error(`Track ${trackId} not found`);
-  }
-
-  const segments = await db.trackSegment.findMany({
-    where: { trackId },
-    orderBy: { segmentIndex: "asc" },
-    select: {
-      id: true,
-      status: true,
-      durationMs: true,
-      segmentIndex: true,
-      fullRecordingReceivedAt: true,
-    },
-  });
-
-  const finalKey = trackRecordingKey(track.sessionId, trackId);
-  const latestSegment = segments[segments.length - 1];
-  const completedSegments = segments.filter(
-    (segment) => segment.status === "complete",
-  );
-
-  if (
-    !latestSegment ||
-    (latestSegment.status !== "complete" && !deps.allowIncompleteLatest)
-  ) {
-    await db.track.updateMany({
-      where: { id: trackId, status: { not: "complete" } },
-      data: { status: "uploading" },
+  for (let attempt = 1; ; attempt += 1) {
+    // Read before the segments, so a change between the two reads outdates
+    // this build rather than going unnoticed.
+    const track = await db.track.findUnique({
+      where: { id: trackId },
+      select: {
+        id: true,
+        sessionId: true,
+        s3Key: true,
+        status: true,
+        durationMs: true,
+        ...BUILD_STATE_SELECT,
+      },
     });
-    return {
-      trackId,
-      status: "pending",
-      s3Key: track.s3Key,
-      segmentCount: completedSegments.length,
-      durationMs: null,
-    };
-  }
 
-  let sourceSegments = completedSegments;
-  let skippedMissingSegment = false;
-  if (deps.skipMissingSegments) {
-    const existingSegments: CompletedSegment[] = [];
-    for (const segment of completedSegments) {
-      if (
-        segment.fullRecordingReceivedAt ||
-        (await trackSegmentRecordingExists(track.sessionId, trackId, segment.id))
-      ) {
-        existingSegments.push(segment);
-      } else {
-        skippedMissingSegment = true;
-      }
+    if (!track) {
+      throw new Error(`Track ${trackId} not found`);
     }
-    sourceSegments = existingSegments;
-  }
 
-  if (sourceSegments.length === 0) {
-    return await markTrackFailedIfNoSegments(
-      trackId,
-      track.s3Key,
-      finalKey,
-      latestSegment.segmentIndex,
+    const segments = await db.trackSegment.findMany({
+      where: { trackId },
+      orderBy: { segmentIndex: "asc" },
+      select: {
+        id: true,
+        status: true,
+        durationMs: true,
+        segmentIndex: true,
+        fullRecordingReceivedAt: true,
+      },
+    });
+    const latestSegment = segments[segments.length - 1];
+    const completedSegments = segments.filter(
+      (segment) => segment.status === "complete",
     );
-  }
+    const result = (
+      status: MaterializationStatus,
+      segmentCount: number,
+      durationMs: number | null = null,
+      s3Key = track.s3Key,
+    ): MaterializationResult => ({
+      trackId,
+      status,
+      s3Key,
+      segmentCount,
+      durationMs,
+    });
 
-  let sourceKeys: string[] = [];
-  try {
-    if (sourceSegments.length === 1) {
-      const [segment] = sourceSegments;
-      sourceKeys = [
-        segment!.fullRecordingReceivedAt
-          ? trackSegmentFullRecordingKey(track.sessionId, trackId, segment!.id)
-          : trackSegmentRecordingKey(track.sessionId, trackId, segment!.id),
-      ];
-    } else {
-      const readObjectBytes = deps.readObjectBytes ?? getObjectBytes;
-      const writeObjectBytes = deps.writeObjectBytes ?? putObjectBytes;
-      sourceKeys = await segmentRecordingKeys(
-        track.sessionId,
-        trackId,
-        sourceSegments,
-        {
-          readObjectBytes,
-          writeObjectBytes,
-        },
-      );
+    if (attempt > 1) {
+      if (track.status === "complete" && !isBuildOwed(track)) {
+        return result("complete", completedSegments.length, track.durationMs);
+      }
+      const startedAgain =
+        latestSegment?.id !== latestSegmentId &&
+        latestSegment?.status !== "complete";
+      if (track.s3PurgedAt || startedAgain || attempt > MAX_BUILD_ATTEMPTS) {
+        return result("superseded", completedSegments.length);
+      }
+    }
+    latestSegmentId = latestSegment?.id;
+
+    if (
+      !latestSegment ||
+      (latestSegment.status !== "complete" && !deps.allowIncompleteLatest)
+    ) {
+      await db.track.updateMany({
+        where: { id: trackId, status: { not: "complete" } },
+        data: { status: "uploading" },
+      });
+      return result("pending", completedSegments.length);
     }
 
-    if (sourceKeys.length === 1) {
-      const [sourceKey] = sourceKeys;
-      // A segment can complete with no artifact ever uploaded — e.g. a slot
-      // concluded after its recorder failed to start. The default segment
-      // shares the logical output key, so the no-copy fast path below would
-      // otherwise mark the track complete with a nonexistent recording
-      // (phantom-complete). The multi-segment path self-checks: a missing
-      // source makes the remux read throw into the failure handler.
+    const { audioRevision } = track;
+    const usedSegments: CompletedSegment[] = [];
+    const sourceKeys: string[] = [];
+    let buildKey: string | null = null;
+    // Outside the try: storage that cannot answer says nothing about the audio.
+    for (const segment of completedSegments) {
+      const key = await findSegmentAudio(track.sessionId, trackId, segment);
+      if (!key) continue;
+      usedSegments.push(segment);
+      sourceKeys.push(key);
+    }
+    let failed = false;
+    try {
+      // For example a slot concluded after its recorder never started.
       if (
-        !sourceSegments[0]!.fullRecordingReceivedAt &&
-        !(await trackSegmentRecordingExists(
-          track.sessionId,
-          trackId,
-          sourceSegments[0]!.id,
-        ))
+        sourceKeys.length === 0 ||
+        (usedSegments.length < completedSegments.length &&
+          !deps.skipMissingSegments)
       ) {
-        console.error(
-          `[materialize] track=${trackId} lone segment has no uploaded artifact; marking failed`,
-        );
-        return await markTrackFailed({
-          trackId,
-          currentS3Key: track.s3Key,
-          finalKey,
-          segmentCount: sourceSegments.length,
-          latestSegmentIndex: latestSegment.segmentIndex,
-        });
+        throw new Error("a completed segment has no stored audio");
       }
-      if (sourceKey !== finalKey) {
+      if (sourceKeys.length > 1) {
+        buildKey = newTrackBuildKey(track.sessionId, trackId);
         const readObjectBytes = deps.readObjectBytes ?? getObjectBytes;
         const writeObjectBytes = deps.writeObjectBytes ?? putObjectBytes;
-        await writeObjectBytes(finalKey, await readObjectBytes(sourceKey));
+        const remuxSegments =
+          deps.remuxSegments ??
+          ((input: RemuxSegmentsInput) =>
+            remuxWebmSegments(input, { readObjectBytes, writeObjectBytes }));
+        await remuxSegments({ sourceKeys, outputKey: buildKey });
       }
-    } else {
-      const readObjectBytes = deps.readObjectBytes ?? getObjectBytes;
-      const writeObjectBytes = deps.writeObjectBytes ?? putObjectBytes;
-      const remuxSegments =
-        deps.remuxSegments ??
-        ((input: RemuxSegmentsInput) =>
-          remuxWebmSegments(input, { readObjectBytes, writeObjectBytes }));
-      await remuxSegments({ sourceKeys, outputKey: finalKey });
+    } catch (error) {
+      console.error(`[materialize] track=${trackId} failed:`, error);
+      failed = true;
     }
-  } catch (error) {
-    console.error(`[materialize] track=${trackId} failed:`, error);
-    return await markTrackFailed({
+
+    if (failed) {
+      if (await markTrackFailed(trackId, audioRevision)) {
+        return result("failed", completedSegments.length);
+      }
+      const now = await db.track.findUnique({
+        where: { id: trackId },
+        select: { status: true, audioRevision: true },
+      });
+      if (now?.status === "complete" && now.audioRevision === audioRevision) {
+        return result("failed", completedSegments.length);
+      }
+      continue;
+    }
+
+    // A lone segment's own file is the track.
+    const s3Key = buildKey ?? sourceKeys[0]!;
+    const durationMs = totalDurationMs(usedSegments);
+    const published = await publish({
+      sessionId: track.sessionId,
       trackId,
-      currentS3Key: track.s3Key,
-      finalKey,
-      segmentCount: sourceSegments.length,
-      latestSegmentIndex: latestSegment.segmentIndex,
+      audioRevision,
+      s3Key,
+      durationMs,
+      newlyPartial:
+        Boolean(deps.partial) || usedSegments.length < completedSegments.length,
+      usedSegments,
+      everySegmentUsed: usedSegments.length === segments.length,
     });
+    if (published) {
+      return result("complete", usedSegments.length, durationMs, s3Key);
+    }
+    // Refused for certain, so nothing refers to this file. Had `publish`
+    // thrown, the outcome could be unknown and the file would have to stay.
+    if (buildKey) await discardBuild(buildKey);
   }
-
-  const durationMs = totalDurationMs(sourceSegments);
-  // Recovery partialness is monotonic. Only write true; omitting false avoids
-  // clearing a marker persisted concurrently after this materialization read.
-  const newlyPartial = Boolean(deps.partial || skippedMissingSegment);
-  const updated = await db.track.updateMany({
-    where: {
-      id: trackId,
-      segments: {
-        none: { segmentIndex: { gt: latestSegment.segmentIndex } },
-      },
-    },
-    data: {
-      status: "complete",
-      s3Key: finalKey,
-      durationMs,
-      ...(newlyPartial ? { partial: true } : {}),
-    },
-  });
-
-  if (updated.count === 0) {
-    return {
-      trackId,
-      status: "superseded",
-      s3Key: track.s3Key,
-      segmentCount: sourceSegments.length,
-      durationMs,
-    };
-  }
-
-  // A full recording may have been received for one of these segments since
-  // they were read, and its own materialization may already have finished. The
-  // file just written would then have put the shorter version back, so build it
-  // again. Checked after writing: anything received later writes later too.
-  const receivedMeanwhile = await db.trackSegment.findMany({
-    where: { trackId, fullRecordingReceivedAt: { not: null } },
-    select: { id: true, fullRecordingReceivedAt: true },
-  });
-  if (
-    receivedMeanwhile.some(
-      (now) =>
-        now.fullRecordingReceivedAt &&
-        !segments.find((read) => read.id === now.id)?.fullRecordingReceivedAt,
-    )
-  ) {
-    return await materializeTrack(trackId, deps);
-  }
-
-  return {
-    trackId,
-    status: "complete",
-    s3Key: finalKey,
-    segmentCount: sourceSegments.length,
-    durationMs,
-  };
 }

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
+import { raiseAudioRevision } from "@/lib/audio-revision";
 import { db } from "@/lib/db";
 import { withSessionLock } from "@/lib/session-lock";
 import { mayReplaceRebuiltFile } from "@/lib/late-full-recording";
@@ -263,6 +264,9 @@ async function ensureLogicalTrackAndSegment(input: {
         }
       }
     }
+
+    // A build that read the segments before this one existed is now outdated.
+    await raiseAudioRevision(client, track.id);
 
     // A new recording attempt is starting on this logical track. If the track
     // already looked finished (or failed), finalize/downloads would keep

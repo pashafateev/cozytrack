@@ -883,15 +883,12 @@ describe("recording upload service integration", () => {
     expect(track).toMatchObject({
       sessionId,
       takeId,
-      s3Key: modules.s3.trackRecordingKey(sessionId, logicalTrackId),
       status: "complete",
       durationMs: 350,
       partial: false,
     });
 
-    const finalBytes = await modules.s3.getObjectBytes(
-      modules.s3.trackRecordingKey(sessionId, logicalTrackId),
-    );
+    const finalBytes = await modules.s3.getObjectBytes(track!.s3Key);
     expect(finalBytes.byteLength).toBeGreaterThan(
       Math.max(firstWebm.byteLength, secondWebm.byteLength),
     );
@@ -1098,9 +1095,10 @@ describe("full recording arriving after a rebuild from chunks", () => {
   }
 
   async function stored(sessionId: string, trackId: string) {
-    return modules.s3.getObjectBytes(
-      modules.s3.trackRecordingKey(sessionId, trackId),
-    );
+    const track = await modules.db.track.findUniqueOrThrow({
+      where: { id: trackId, sessionId },
+    });
+    return modules.s3.getObjectBytes(track.s3Key);
   }
 
   async function sessionTrack(sessionId: string) {
@@ -1125,7 +1123,7 @@ describe("full recording arriving after a rebuild from chunks", () => {
     await expect(stored(sessionId, trackId)).resolves.toEqual(full);
     await expect(
       modules.s3.getObjectBytes(
-        modules.s3.trackSegmentSourceRecordingKey(sessionId, trackId, trackId),
+        modules.s3.trackSegmentRecordingKey(sessionId, trackId, trackId),
       ),
     ).resolves.toEqual(SHORT);
     const track = await modules.db.track.findUniqueOrThrow({
@@ -1428,11 +1426,14 @@ describe("full recording arriving after a rebuild from chunks", () => {
     });
 
     expect(result.status).toBe("complete");
-    expect(sources).toHaveLength(2);
-    expect(sources[1]).toContain(
-      modules.s3.trackSegmentFullRecordingKey(sessionId, trackId, secondId),
+    // The completion published its own build, so the older one gives way to it.
+    expect(sources).toHaveLength(1);
+    expect((await stored(sessionId, trackId)).byteLength).toBeGreaterThan(
+      (await makeTinyWebm(660)).byteLength,
     );
-    await expect(stored(sessionId, trackId)).resolves.toEqual(new Uint8Array([2]));
+    await expect(
+      modules.db.trackSegment.findUnique({ where: { id: secondId } }),
+    ).resolves.toMatchObject({ recoveredFromChunks: false });
   });
 
   it("stays retryable when rebuilding an unfinished partial track fails", async () => {
@@ -1686,30 +1687,23 @@ describe("full recording arriving after a rebuild from chunks", () => {
     await expect(stored(sessionId, trackId)).resolves.toEqual(full);
   });
 
-  it("finishes segments one at a time, so the last one clears the partial marker", async () => {
+  it("clears the partial marker when two segments' full recordings arrive at once", async () => {
     const { sessionId, trackId } = await rebuiltTrack({ secondPart: 2 });
     const secondId = await addRebuiltSecondSegment(sessionId, trackId);
-    const { finishFullRecording } = await import("@/lib/late-full-recording");
-    const stillRebuilt = () =>
+    await storeFullRecording(sessionId, trackId);
+
+    const responses = await Promise.all(
+      [trackId, secondId].map((segmentId) =>
+        completeAsHost({ sessionId, trackId, segmentId, durationMs: 120 }),
+      ),
+    );
+
+    expect(responses.map((res) => res.status)).toEqual([200, 200]);
+    await expect(
       modules.db.trackSegment.count({
         where: { trackId, recoveredFromChunks: true },
-      });
-
-    let finishing: Promise<unknown> = Promise.resolve();
-    await modules.withSessionLock(sessionId, async () => {
-      finishing = Promise.all(
-        [trackId, secondId].map((segmentId) =>
-          finishFullRecording(sessionId, trackId, segmentId, {
-            segmentAudioMissing: false,
-          }),
-        ),
-      );
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      expect(await stillRebuilt()).toBe(2);
-    });
-    await finishing;
-
-    expect(await stillRebuilt()).toBe(0);
+      }),
+    ).resolves.toBe(0);
     await expect(
       modules.db.track.findUnique({ where: { id: trackId } }),
     ).resolves.toMatchObject({ partial: false });
@@ -1749,13 +1743,16 @@ describe("full recording arriving after a rebuild from chunks", () => {
 
   it("stays partial while another segment is still a rebuild", async () => {
     const { sessionId, trackId } = await rebuiltTrack({ secondPart: 2 });
-    await addRebuiltSecondSegment(sessionId, trackId);
-    const { finishFullRecording } = await import("@/lib/late-full-recording");
+    const secondId = await addRebuiltSecondSegment(sessionId, trackId);
+    await modules.s3.putObjectBytes(
+      modules.s3.trackSegmentRecordingKey(sessionId, trackId, secondId),
+      new Uint8Array(await makeTinyWebm(660)),
+    );
+    await storeFullRecording(sessionId, trackId);
 
-    await finishFullRecording(sessionId, trackId, trackId, {
-      segmentAudioMissing: false,
-    });
+    const res = await completeAsHost({ sessionId, trackId, durationMs: 120 });
 
+    expect(res.status).toBe(200);
     await expect(
       modules.db.track.findUnique({ where: { id: trackId } }),
     ).resolves.toMatchObject({ partial: true });

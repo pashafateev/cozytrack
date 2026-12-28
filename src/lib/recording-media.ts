@@ -158,9 +158,10 @@ const NOT_MEASURED: MeasuredRecording = {
 /**
  * Measures one segment's stored recording.
  *
- * The default segment uploads to the logical track key, which materialization
- * later overwrites with the merged track after preserving the raw upload at a
- * separate source key. A concurrent completion can do that while this runs,
+ * The default segment uploads to the logical track key. Before issue #232,
+ * materialization overwrote it with the merged track after preserving the raw
+ * upload at a separate source key; recovery still stitches to that key. A
+ * concurrent recovery can do that while this runs,
  * so the measurement is taken from the source key when it exists, each file's
  * reads are pinned to one object version, and a measurement taken from the
  * logical key is discarded and retaken from the source if the source has

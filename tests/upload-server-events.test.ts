@@ -20,7 +20,9 @@ vi.mock("@/lib/recording-media", () => ({
 }));
 
 vi.mock("@/lib/db", () => ({ db: {
-  track: { findUnique: async () => ({ ...state.track }) },
+  $executeRaw: async () => 0,
+  async $transaction(fn: (tx: unknown) => unknown) { return fn(this); },
+  track: { findUnique: async () => ({ ...state.track }), updateMany: async () => ({ count: 1 }) },
   trackSegment: {
     findUnique: async () => ({ ...state.segment }),
     findMany: async () => [{ ...state.segment }],
