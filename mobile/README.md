@@ -2,7 +2,7 @@
 
 **Status: pilot, not supported mobile recording.** It works on one Galaxy A15;
 other phones, phone calls, and headsets are untested. For the results and gaps, see
-[`evidence.md`](../openspec/changes/add-mobile-guest-client/evidence.md).
+[`evidence.md`](../docs/mobile/evidence.md).
 Do not use this build for irreplaceable recordings or distribute it as production
 support.
 
@@ -177,5 +177,5 @@ not extend upload authorization indefinitely.
   recording. No OS backup, audio export/share feature, or app-store release is
   included.
 
-Device checks and their results are tracked in the OpenSpec
-evidence document. Keep the change open; do not archive it as implemented.
+Device checks and their results are tracked in the
+[evidence document](../docs/mobile/evidence.md).

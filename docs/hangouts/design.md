@@ -1,8 +1,10 @@
-# Design
+# Small-group hangouts design
+
+**Status: deferred, not implemented.**
 
 ## Context
 
-See `proposal.md` for motivation and scope and [issue #201](https://github.com/pashafateev/cozytrack/issues/201) for the full research record. The user selected an explicit host **Move to hangout** button. This document proposes implementation choices for review; it does not authorize deployment.
+This proposes an opt-in, audio-only WebRTC hangout for 2–4 people who keep talking after recording, so they stop using LiveKit connection minutes. See [issue #201](https://github.com/pashafateev/cozytrack/issues/201) for the full research record. The original proposal, detailed requirements, and task list are in [git history](https://github.com/pashafateev/cozytrack/tree/de394d26073243c99acfa7a7747d99b6bb7c8723/openspec/changes/add-small-group-hangouts). The user selected an explicit host **Move to hangout** button. This document proposes implementation choices for review; it does not authorize deployment.
 
 Inspection baseline: `850d93f337738c7e7e5bf2e576e3d2cae0a5f957`.
 
