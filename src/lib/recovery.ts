@@ -618,7 +618,7 @@ async function recoverTrackInternal(
     // Its segments are settled; only the build that should have followed is
     // missing. If this one fails, the track keeps the audio it has.
     const materialized = await materializeTrack(trackId, {
-      allowIncompleteLatest: true,
+      allowIncompleteLatest: "if-finished",
       skipMissingSegments: true,
     });
     const now = await currentState(trackId);

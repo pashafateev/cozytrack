@@ -507,7 +507,7 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       // still recording would have moved the track out of either status.)
       const materialized = await materializeTrack(trackId, {
         partial: recoveredPartial,
-        allowIncompleteLatest: true,
+        allowIncompleteLatest: "if-finished",
         skipMissingSegments: true,
       });
       diagnostics.materialized(materialized.status);

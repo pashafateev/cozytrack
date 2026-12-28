@@ -58,7 +58,10 @@ export type MaterializeTrackDeps = {
   writeObjectBytes?: (key: string, bytes: Uint8Array) => Promise<void>;
   remuxSegments?: (input: RemuxSegmentsInput) => Promise<void>;
   partial?: boolean;
-  allowIncompleteLatest?: boolean;
+  // Build although the newest segment never delivered its audio. A caller that
+  // found the track finished passes "if-finished": should its participant have
+  // started recording again since, finishing it now would refuse their upload.
+  allowIncompleteLatest?: boolean | "if-finished";
   skipMissingSegments?: boolean;
 };
 
@@ -298,6 +301,15 @@ export async function materializeTrack(
         data: { status: "uploading" },
       });
       return result("pending", completedSegments.length);
+    }
+
+    if (
+      latestSegment.status !== "complete" &&
+      deps.allowIncompleteLatest === "if-finished" &&
+      track.status !== "complete" &&
+      track.status !== "failed"
+    ) {
+      return result("superseded", completedSegments.length);
     }
 
     const { audioRevision } = track;

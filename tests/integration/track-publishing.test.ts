@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import ffmpegStaticPath from "ffmpeg-static";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
 // Issue #232: a build never writes over a file, and moves the track to its
@@ -196,6 +196,33 @@ async function complete(body: Record<string, unknown>) {
   return m.completeUpload(post("/api/upload/complete", body, await asHost()));
 }
 
+async function startAgain(sessionId: string, trackId: string) {
+  const res = await m.presignUpload(
+    post(
+      "/api/upload/presign",
+      {
+        sessionId, trackId, segmentId: `segment-${randomUUID()}`,
+        partNumber: 0, participantName: "Guest",
+      },
+      await asHost(),
+    ),
+  );
+  expect(res.status).toBe(200);
+}
+
+/** Runs `meanwhile` just before the next request reaches storage. */
+function beforeNextStorageRequest(meanwhile: () => Promise<void>) {
+  const send = m.s3.s3.send.bind(m.s3.s3) as (...args: unknown[]) => unknown;
+  let pending = true;
+  return vi.spyOn(m.s3.s3, "send").mockImplementation((async (...args: unknown[]) => {
+    if (pending) {
+      pending = false;
+      await meanwhile();
+    }
+    return send(...args);
+  }) as never);
+}
+
 async function finalize(sessionId: string) {
   return m.finalizeSession(post(`/api/sessions/${sessionId}/finalize`, {}, {}), {
     params: Promise.resolve({ id: sessionId }),
@@ -337,23 +364,49 @@ describe("publishing a track", () => {
     const result = await m.materializeTrack(trackId, {
       allowIncompleteLatest: true,
       remuxSegments: joinThen(async () => {
-        const res = await m.presignUpload(
-          post(
-            "/api/upload/presign",
-            {
-              sessionId, trackId, segmentId: `segment-${randomUUID()}`,
-              partNumber: 0, participantName: "Guest",
-            },
-            await asHost(),
-          ),
-        );
-        expect(res.status).toBe(200);
+        await startAgain(sessionId, trackId);
       }),
     });
 
     expect(result.status).toBe("superseded");
     expect((await track(trackId)).status).not.toBe("complete");
     expect(await builds(sessionId, trackId)).toEqual([]);
+  });
+
+  it("leaves a track open when its guest starts again while an owed build is picked up", async () => {
+    const { sessionId, trackId, thirdId } = await trackOwedABuild();
+    // Without figures, so the request measures the file before it builds.
+    await m.db.trackSegment.update({ where: { id: thirdId }, data: { durationMs: null } });
+    const spy = beforeNextStorageRequest(() => startAgain(sessionId, trackId));
+    try {
+      const res = await complete({ sessionId, trackId, segmentId: thirdId, durationMs: 300 });
+      expect(res.status).toBe(200);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect((await track(trackId)).status).toBe("recording");
+  });
+
+  it("leaves a track open when its guest starts again while a full recording is applied", async () => {
+    const { sessionId, trackId, segmentIds } = await seedTrack([
+      { bytes: low, recoveredFromChunks: true },
+      { bytes: high },
+    ]);
+    await m.materializeTrack(trackId);
+    await m.s3.putObjectBytes(
+      m.s3.trackSegmentFullRecordingKey(sessionId, trackId, segmentIds[0]),
+      high,
+    );
+    const spy = beforeNextStorageRequest(() => startAgain(sessionId, trackId));
+    try {
+      // Not confirmed, so the recorder keeps its copy and tries again.
+      expect((await complete({ sessionId, trackId, durationMs: 300 })).status).toBe(500);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect((await track(trackId)).status).toBe("recording");
   });
 
   it("does not revive a track that was purged during the build", async () => {
