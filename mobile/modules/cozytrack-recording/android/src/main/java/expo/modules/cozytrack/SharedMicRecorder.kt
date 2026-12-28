@@ -1,6 +1,8 @@
 package expo.modules.cozytrack
 
+import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import com.livekit.reactnative.LiveKitReactNative
 import livekit.org.webrtc.AudioTrackSink
 import org.json.JSONObject
@@ -8,10 +10,28 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+
+/** Where microphone samples come from: LiveKit in the app, a stand-in in JVM tests. */
+interface SampleSource {
+    fun register(sink: AudioTrackSink)
+    fun unregister(sink: AudioTrackSink)
+}
+
+/** LiveKit's one microphone, shared with the call. */
+object LiveKitMicrophone : SampleSource {
+    override fun register(sink: AudioTrackSink) {
+        LiveKitReactNative.audioRecordSamplesDispatcher.registerSink(sink)
+    }
+
+    override fun unregister(sink: AudioTrackSink) {
+        LiveKitReactNative.audioRecordSamplesDispatcher.unregisterSink(sink)
+    }
+}
 
 /**
  * Borrows LiveKit's one microphone's PCM dispatcher. Never opens AudioRecord,
@@ -19,15 +39,25 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * This pins the integration to @livekit/react-native 3.1.0's Android API.
  * Device quality and interruption behavior remain unverified pilot gates.
+ *
+ * Each take is also converted for upload while it is captured, on a thread of
+ * its own that reads the samples back from disk. The take never depends on
+ * that: if it fails, [encode] converts the retained samples afterwards.
  */
 class SharedMicRecorder(
     private val files: RecordingFiles,
     private val isRoomHeld: () -> Boolean,
     private val encodeFile: (File, File) -> Unit = { pcm, output -> OpusWebmEncoder().encode(pcm, output) },
+    private val requireEncoder: () -> Unit = { OpusWebmEncoder().requireEncoder() },
+    private val microphone: SampleSource = LiveKitMicrophone,
+    /** Converts a take while it is captured: samples to follow, the finished file, and whether to stop. */
+    private val encodeWhileCapturing: (PcmFrames, File, () -> Boolean) -> Unit =
+        { frames, output, cancelled -> OpusWebmEncoder().encode(frames, output, cancelled) },
     private val onError: (String, String) -> Unit
 ) {
-    private val encoder = OpusWebmEncoder()
     private val cleanup = Executors.newSingleThreadExecutor()
+    /** Conversions begun during capture that have not ended yet, by recording. */
+    private val conversions = ConcurrentHashMap<String, LiveConversion>()
     @Volatile private var active: Capture? = null
     @Volatile private var foreground = true
 
@@ -37,7 +67,7 @@ class SharedMicRecorder(
     fun start(id: String) {
         check(foreground || isRoomHeld()) { "This pilot records only while its screen is in the foreground" }
         check(active == null) { "A local recorder already owns the microphone samples" }
-        encoder.requireEncoder()
+        requireEncoder()
         val directory = files.directory(id)
         check(File(directory, "recording.json").exists()) { "Persist a manifest before capture starts" }
         check(!File(directory, "capture.pcm").exists()) { "Never overwrite a retained recording" }
@@ -103,14 +133,29 @@ class SharedMicRecorder(
     }
 
     /**
-     * Takes minutes for a long take, so it must hold no lock that start() or
+     * Can take minutes for a long take, so it must hold no lock that start() or
      * stop() needs. Callers run one at a time. The encoder commits its file by
      * rename and retained samples never change, so an existing file is complete.
+     *
+     * Usually the take was converted while it was captured and there is little
+     * or nothing left to wait for. Only one conversion may write a recording's
+     * working file, so one begun during capture is waited for, not joined; it
+     * gives up by itself if the encoder stalls.
      */
     fun encode(id: String) {
         val samples = checkedSamples(id)
         val output = File(samples.parentFile, "recording.webm")
+        if (output.length() > 0L) return
+        conversions[id]?.await()
         if (output.length() == 0L) encodeFile(samples, output)
+    }
+
+    /** Stops a stopped take's conversion, so that its files can be removed. */
+    fun stopConverting(id: String) {
+        conversions[id]?.let {
+            it.cancel()
+            it.await(5, TimeUnit.SECONDS)
+        }
     }
 
     private fun samplesMs(samples: File) = samples.length() / 2 * 1000L / OpusWebmEncoder.SAMPLE_RATE
@@ -128,6 +173,8 @@ class SharedMicRecorder(
 
     @Synchronized
     fun release() {
+        // Before closing the capture, which would otherwise let them finish their files.
+        conversions.values.forEach { it.cancel() }
         active?.close()
         active = null
         cleanup.shutdown()
@@ -147,6 +194,7 @@ class SharedMicRecorder(
         private var attached = false
         private var closed = false
         private var stopping = false
+        private val end = TakeEnd()
 
         fun start() {
             writer.execute {
@@ -175,13 +223,17 @@ class SharedMicRecorder(
                     writerFinished.countDown()
                 }
             }
-            LiveKitReactNative.audioRecordSamplesDispatcher.registerSink(this)
+            microphone.register(this)
             attached = true
             watchdog.scheduleAtFixedRate({
                 if (accepting && SystemClock.elapsedRealtime() - lastSampleMs > 3000) {
                     fail("Microphone samples stopped; local recording needs recovery")
                 }
             }, 1, 1, TimeUnit.SECONDS)
+            // Last, and never fatal: the take does not depend on it. A failing capture may
+            // already have closed by now, so the conversion is told at once if it has.
+            runCatching { LiveConversion(id, directory).also { it.start() }.let { end.onReached(it::finish) } }
+                .onFailure { Log.w(TAG, "Could not start converting while recording", it) }
         }
 
         override fun onData(
@@ -229,7 +281,7 @@ class SharedMicRecorder(
         fun close() {
             if (closed) return
             if (attached) {
-                LiveKitReactNative.audioRecordSamplesDispatcher.unregisterSink(this)
+                microphone.unregister(this)
                 attached = false
             }
             accepting = false
@@ -245,6 +297,68 @@ class SharedMicRecorder(
                 "PCM writer did not drain; local files have been retained"
             }
             closed = true
+            // Every sample is on disk now, so the conversion can be told where the take ends.
+            end.reached(File(directory, "capture.pcm").length())
         }
+    }
+
+    /**
+     * Converts one take while it is captured and finishes shortly after the
+     * capture closes. Nothing here may reach the capture: any failure only
+     * means that [encode] converts the retained samples instead.
+     */
+    private inner class LiveConversion(private val id: String, private val directory: File) {
+        private val frames = PcmFrames(File(directory, "capture.pcm"))
+        private val ended = CountDownLatch(1)
+        @Volatile private var cancelled = false
+        @Volatile private var closedAtMs = 0L
+
+        fun start() {
+            conversions[id] = this
+            try {
+                Thread(::run, "cozytrack-convert").start()
+            } catch (error: Throwable) {
+                end()
+                throw error
+            }
+        }
+
+        private fun run() {
+            try {
+                // The live call comes first; this only has to keep up with real time.
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+                encodeWhileCapturing(frames, File(directory, "recording.webm")) { cancelled }
+                Log.i(TAG, "Converted while recording; ready ${SystemClock.elapsedRealtime() - closedAtMs} ms after capture closed")
+            } catch (error: Throwable) {
+                Log.w(TAG, "Converting while recording did not finish; the upload converts the retained samples", error)
+            } finally {
+                end()
+            }
+        }
+
+        private fun end() {
+            runCatching { frames.close() }
+            conversions.remove(id, this)
+            ended.countDown()
+        }
+
+        /** The capture closed with this many bytes on disk. */
+        fun finish(byteLength: Long) {
+            closedAtMs = SystemClock.elapsedRealtime()
+            frames.finish(byteLength)
+        }
+
+        /** Stops without finishing or renaming the file. */
+        fun cancel() {
+            cancelled = true
+        }
+
+        fun await() = ended.await()
+
+        fun await(time: Long, unit: TimeUnit) = ended.await(time, unit)
+    }
+
+    private companion object {
+        const val TAG = "CozytrackRecording"
     }
 }

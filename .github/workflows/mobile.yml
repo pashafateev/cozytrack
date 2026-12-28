@@ -122,10 +122,12 @@ jobs:
           key: ${{ steps.robolectric.outputs.cache-primary-key }}
 
       # One architecture is enough to prove the app builds, and is much faster.
+      # The on-device encoder tests are only compiled here; they need a phone to run.
       - name: Run native tests and build the app
         working-directory: mobile/android
         run: >-
-          ./gradlew :cozytrack-recording:testDebugUnitTest :app:assembleDebug
+          ./gradlew :cozytrack-recording:testDebugUnitTest
+          :cozytrack-recording:assembleDebugAndroidTest :app:assembleDebug
           --no-daemon -PreactNativeArchitectures=arm64-v8a
 
       - name: Upload native test reports
