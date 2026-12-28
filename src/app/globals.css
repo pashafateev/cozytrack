@@ -102,3 +102,32 @@ button, a, [role="button"] {
   50%  { opacity: 0.55; }
   100% { opacity: 1;    }
 }
+
+/* Slim gradient slider — the fill width is set inline from its value. */
+.volume-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.volume-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--text);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+}
+.volume-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--text);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+}
+.volume-slider:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 5px;
+}

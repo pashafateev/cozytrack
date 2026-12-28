@@ -16,6 +16,15 @@ import {
   shapeLevel,
   smoothLevel,
 } from "@/lib/audio-meter";
+import {
+  DEFAULT_PARTICIPANT_VOLUME,
+  effectiveVolume,
+  type ParticipantVolumes,
+} from "@/lib/participant-volume";
+import {
+  createReceivedLevelReader,
+  type ReceivedLevelReader,
+} from "@/lib/received-level";
 
 const POLL_INTERVAL_MS = 100; // ~10 Hz, per the issue.
 
@@ -34,10 +43,19 @@ interface RemoteLevels {
  * Returns the live audio level (0..255) and clipping flag for each remote
  * participant. Reads from `RTCRtpReceiver.getStats()` via the LiveKit
  * RemoteTrack's `getRTCStatsReport()` ~10 times per second.
+ *
+ * Chrome scales that stat by the element's playback volume, so anyone this
+ * listener has turned down is metered from the received track instead. Their
+ * bar and clip warning keep showing what they are really sending.
  */
 export function useRemoteAudioLevels(
   participants: ReadonlyArray<RemoteParticipant>,
+  volumes: ParticipantVolumes,
 ): RemoteLevels {
+  // Read through a ref so dragging a slider doesn't restart the poll loop.
+  const volumesRef = useRef(volumes);
+  volumesRef.current = volumes;
+
   const [state, setState] = useState<RemoteLevels>(() => ({
     levels: new Map(),
     clipping: new Set(),
@@ -48,10 +66,52 @@ export function useRemoteAudioLevels(
   const consecutiveClipFramesRef = useRef<Map<string, number>>(new Map());
   const clipHoldFramesRef = useRef<Map<string, number>>(new Map());
   const smoothedRef = useRef<Map<string, number>>(new Map());
+  // Outlives the poll loop, which restarts whenever the participant list
+  // refreshes; rebuilding the graph each time would make the meter flicker.
+  const readersRef = useRef<Map<string, ReceivedLevelReader>>(new Map());
+
+  useEffect(() => {
+    const readers = readersRef.current;
+    return () => {
+      for (const reader of readers.values()) reader.dispose();
+      readers.clear();
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const readers = readersRef.current;
+
+    function releaseReader(identity: string) {
+      readers.get(identity)?.dispose();
+      readers.delete(identity);
+    }
+
+    /** Level before playback volume, or undefined to use getStats. */
+    function receivedLevel(
+      identity: string,
+      track: MediaStreamTrack | undefined,
+    ): number | undefined {
+      if (cancelled) return undefined;
+      const volume = effectiveVolume(
+        volumesRef.current.get(identity) ?? DEFAULT_PARTICIPANT_VOLUME,
+      );
+      if (volume === 100 || !track) {
+        releaseReader(identity);
+        return undefined;
+      }
+      try {
+        if (readers.get(identity)?.track !== track) {
+          releaseReader(identity);
+          readers.set(identity, createReceivedLevelReader(track));
+        }
+        return readers.get(identity)?.read();
+      } catch {
+        releaseReader(identity);
+        return undefined;
+      }
+    }
 
     async function pollOnce() {
       const nextLevels = new Map<string, number>();
@@ -102,6 +162,8 @@ export function useRemoteAudioLevels(
           for (const pub of participant.audioTrackPublications.values()) {
             const track = pub.track;
             if (!track) continue;
+            audioLevel = receivedLevel(identity, track.mediaStreamTrack);
+            if (audioLevel !== undefined) break;
             try {
               const report = await track.getRTCStatsReport();
               if (!report) continue;
@@ -153,6 +215,9 @@ export function useRemoteAudioLevels(
 
       // Drop entries for participants that have left.
       const liveIdentities = new Set(snapshot.map((p) => p.identity));
+      for (const id of [...readers.keys()]) {
+        if (!liveIdentities.has(id)) releaseReader(id);
+      }
       for (const id of smoothedRef.current.keys()) {
         if (!liveIdentities.has(id)) {
           smoothedRef.current.delete(id);
