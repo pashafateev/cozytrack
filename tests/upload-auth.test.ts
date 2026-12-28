@@ -199,6 +199,7 @@ vi.mock("@/lib/db", () => {
 vi.mock("@/lib/s3", () => ({
   getPresignedPutUrl: mocks.getPresignedPutUrl,
   deleteTrackSegmentChunks: mocks.deleteTrackSegmentChunks,
+  trackSegmentSourceRecordingExists: async () => false,
   trackRecordingKey: (sessionId: string, trackId: string) =>
     `sessions/${sessionId}/tracks/${trackId}/recording.webm`,
   trackSegmentPrefix: (sessionId: string, trackId: string, segmentId: string) =>

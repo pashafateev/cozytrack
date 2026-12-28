@@ -88,6 +88,15 @@ model Track {
   // session was finalized: anything ingested before then holds the older,
   // rebuilt version. See issue #226.
   replacedAfterFinalizeAt DateTime?
+  // Goes up whenever a segment starts or its audio changes. A build publishes
+  // its file only if this has not moved since it read the segments, and then
+  // stores the value in publishedRevision. While the two differ a build is
+  // owed, for example because the last one died. See issue #232.
+  audioRevision     Int            @default(0)
+  publishedRevision Int            @default(0)
+  // Set by migration only: recording.webm may hold the joined track instead of
+  // the first segment's upload. No code writes a joined track there any more.
+  oldKeyReused      Boolean        @default(false)
   createdAt        DateTime       @default(now())
   updatedAt        DateTime       @updatedAt
   segments         TrackSegment[]

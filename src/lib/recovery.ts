@@ -1,4 +1,10 @@
 import { SOURCE_BOUND_FIGURES_CLEARED } from "@/lib/capture-stats";
+import {
+  BUILD_STATE_SELECT,
+  isBuildOwed,
+  markTrackFailed,
+  raiseAudioRevision,
+} from "@/lib/audio-revision";
 import { db } from "@/lib/db";
 import { randomUUID } from "node:crypto";
 import { logServerUploadDiagnostic } from "@/lib/upload-diagnostics-server";
@@ -15,6 +21,7 @@ import {
   trackSegmentSourceRecordingExists,
   trackSegmentSourceRecordingKey,
 } from "@/lib/s3";
+import { withSessionLock } from "@/lib/session-lock";
 import { materializeTrack } from "@/lib/track-materialization";
 
 export type RecoveryOutcome =
@@ -120,6 +127,37 @@ async function mergeChunkParts(
   };
 }
 
+async function currentState(trackId: string) {
+  const track = await db.track.findUnique({
+    where: { id: trackId },
+    select: { status: true, partial: true },
+  });
+  if (!track) throw new Error(`Track ${trackId} not found`);
+  return track;
+}
+
+/**
+ * Ends a recovery that found nothing usable. If the track changed since it
+ * was read (say, its recorder's upload was just published), it is left alone
+ * and reported as it now is.
+ */
+async function failRecovery(
+  track: { id: string; audioRevision: number },
+  outcome: "failed_too_large" | "failed_no_chunks",
+  chunkCount: number,
+): Promise<RecoveryResult> {
+  const result = { trackId: track.id, chunkCount, missingPartNumbers: [] };
+  if (await markTrackFailed(track.id, track.audioRevision)) {
+    return { ...result, outcome, partial: false, status: "failed" };
+  }
+  const now = await currentState(track.id);
+  return {
+    ...result,
+    outcome: now.status === "complete" ? "already_complete" : "skipped_active",
+    ...now,
+  };
+}
+
 // Byte-concats a segment's chunk objects into its recording key and marks the
 // segment and track complete. Chunks are preserved in S3 for manual ffmpeg
 // re-stitching. `forcePartial` flags the track partial even without chunk
@@ -127,6 +165,7 @@ async function mergeChunkParts(
 async function stitchSegmentChunks(input: {
   sessionId: string;
   trackId: string;
+  audioRevision: number;
   segmentId: string;
   parts: ChunkPart[];
   maxStitchBytes?: number;
@@ -141,18 +180,11 @@ async function stitchSegmentChunks(input: {
         input.maxStitchBytes ?? DEFAULT_MAX_STITCH_BYTES
       }; marking failed (chunks preserved)`
     );
-    await db.track.update({
-      where: { id: trackId },
-      data: { status: "failed" },
-    });
-    return {
-      trackId,
-      outcome: "failed_too_large",
-      partial: false,
-      status: "failed",
-      chunkCount: parts.length,
-      missingPartNumbers: [],
-    };
+    return await failRecovery(
+      { id: trackId, audioRevision: input.audioRevision },
+      "failed_too_large",
+      parts.length,
+    );
   }
 
   const missing = merged.missingPartNumbers;
@@ -183,9 +215,12 @@ async function stitchSegmentChunks(input: {
 
   // Keep the segment row in sync so later segment completions don't see it
   // as forever-pending; updateMany tolerates legacy tracks without rows.
-  await db.trackSegment.updateMany({
-    where: { id: segmentId, trackId },
-    data: { status: "complete", completedAt: new Date() },
+  await withSessionLock(sessionId, async (tx) => {
+    await tx.trackSegment.updateMany({
+      where: { id: segmentId, trackId },
+      data: { status: "complete", completedAt: new Date() },
+    });
+    await raiseAudioRevision(tx, trackId);
   });
 
   const materialized = await materializeTrack(trackId, {
@@ -386,23 +421,28 @@ export async function recoverInterruptedTrackSegments(
         log("unknown");
         continue;
       }
-      // Once another completed segment will be added to the source set, the
-      // existing logical artifact is stale. Invalidate it before committing the
-      // segment transition so a crash or remux failure leaves a durable retry
-      // signal for either upload completion or stopped-take recovery.
-      await db.track.updateMany({
-        where: { id: trackId, status: "complete" },
-        data: { status: "uploading" },
+      // With another completed segment to include, the published audio is
+      // stale. Invalidate it together with the segment transition, so a crash
+      // or a failed build leaves a durable retry signal for either upload
+      // completion or stopped-take recovery.
+      const completed = await withSessionLock(track.sessionId, async (tx) => {
+        const updated = await tx.trackSegment.updateMany({
+          where: {
+            id: segment.id,
+            trackId,
+            status: { notIn: ["complete", "failed"] },
+          },
+          data: { status: "complete", completedAt: new Date() },
+        });
+        if (updated.count === 0) return false;
+        await tx.track.updateMany({
+          where: { id: trackId, status: "complete" },
+          data: { status: "uploading" },
+        });
+        await raiseAudioRevision(tx, trackId);
+        return true;
       });
-      const updated = await db.trackSegment.updateMany({
-        where: {
-          id: segment.id,
-          trackId,
-          status: { notIn: ["complete", "failed"] },
-        },
-        data: { status: "complete", completedAt: new Date() },
-      });
-      if (updated.count > 0) {
+      if (completed) {
         recoveredSegmentIds.push(segment.id);
         log(usedExistingSource ? "already_exists" : "succeeded", {
           bytes: recoveredBytes,
@@ -435,6 +475,7 @@ export async function recoverStoppedTakeTracks(
       sessionId: true,
       status: true,
       partial: true,
+      ...BUILD_STATE_SELECT,
       segments: {
         orderBy: { segmentIndex: "asc" },
         select: {
@@ -473,7 +514,8 @@ export async function recoverStoppedTakeTracks(
       hasInterruptedOlderSegment ||
       recovered.recoveredSegmentIds.length > 0 ||
       recovered.partial ||
-      track.status !== "complete";
+      track.status !== "complete" ||
+      isBuildOwed(track);
     if (!shouldMaterialize) continue;
 
     const startedAt = Date.now();
@@ -500,6 +542,9 @@ export async function recoverStoppedTakeTracks(
       materializationStatus: materialized.status,
     });
     if (materialized.status !== "complete") {
+      // Nothing was recovered and the track was finished: it still has the
+      // audio it had, so a build it is owed need not hold up the stop.
+      if (track.status === "complete" && !hasInterruptedOlderSegment) continue;
       throw new Error(
         `Stopped take ${takeId} failed to materialize track ${track.id}: ${materialized.status}`,
       );
@@ -555,13 +600,39 @@ async function recoverTrackInternal(
 ): Promise<RecoveryResult> {
   const track = await db.track.findUnique({
     where: { id: trackId },
-    select: { id: true, sessionId: true, status: true, partial: true },
+    select: {
+      id: true,
+      sessionId: true,
+      status: true,
+      partial: true,
+      ...BUILD_STATE_SELECT,
+    },
   });
 
   if (!track) {
     throw new Error(`Track ${trackId} not found`);
   }
   setDiagnosticScope(track.sessionId);
+
+  if (track.status === "complete" && isBuildOwed(track)) {
+    // Its segments are settled; only the build that should have followed is
+    // missing. If this one fails, the track keeps the audio it has.
+    const materialized = await materializeTrack(trackId, {
+      allowIncompleteLatest: "if-finished",
+      skipMissingSegments: true,
+    });
+    const now = await currentState(trackId);
+    return {
+      trackId,
+      outcome:
+        materialized.status === "complete"
+          ? "recovered_from_recording"
+          : "failed_materialization",
+      ...now,
+      chunkCount: 0,
+      missingPartNumbers: [],
+    };
+  }
 
   if (track.status === "complete") {
     return {
@@ -637,6 +708,7 @@ async function recoverTrackInternal(
         return await stitchSegmentChunks({
           sessionId,
           trackId,
+          audioRevision: track.audioRevision,
           segmentId: newest.id,
           parts: newestParts,
           maxStitchBytes: options.maxStitchBytes,
@@ -658,9 +730,12 @@ async function recoverTrackInternal(
         (await trackSegmentRecordingExists(sessionId, trackId, segment.id));
       if (!recovered) continue;
       if (segment.status !== "complete") {
-        await db.trackSegment.updateMany({
-          where: { id: segment.id },
-          data: { status: "complete", completedAt: new Date() },
+        await withSessionLock(sessionId, async (tx) => {
+          await tx.trackSegment.updateMany({
+            where: { id: segment.id },
+            data: { status: "complete", completedAt: new Date() },
+          });
+          await raiseAudioRevision(tx, trackId);
         });
       }
       if (newerSegmentLost && !track.partial) {
@@ -700,18 +775,19 @@ async function recoverTrackInternal(
   // its tab died, we can mark the row complete without touching chunks.
   // Covers legacy tracks that predate TrackSegment rows.
   if (await trackRecordingExists(sessionId, trackId)) {
-    await db.track.update({
-      where: { id: trackId },
+    const updated = await db.track.updateMany({
+      where: { id: trackId, audioRevision: track.audioRevision, s3PurgedAt: null },
       data: {
         status: "complete",
         s3Key: trackRecordingKey(sessionId, trackId),
+        publishedRevision: track.audioRevision,
       },
     });
+    const now = await currentState(trackId);
     return {
       trackId,
-      outcome: "recovered_from_recording",
-      partial: track.partial,
-      status: "complete",
+      outcome: updated.count > 0 ? "recovered_from_recording" : "skipped_active",
+      ...now,
       chunkCount: 0,
       missingPartNumbers: [],
     };
@@ -720,18 +796,7 @@ async function recoverTrackInternal(
   const parts = await listTrackChunkParts(sessionId, trackId);
 
   if (parts.length === 0) {
-    await db.track.update({
-      where: { id: trackId },
-      data: { status: "failed" },
-    });
-    return {
-      trackId,
-      outcome: "failed_no_chunks",
-      partial: false,
-      status: "failed",
-      chunkCount: 0,
-      missingPartNumbers: [],
-    };
+    return await failRecovery(track, "failed_no_chunks", 0);
   }
 
   // Activity gate: if the newest chunk landed too recently the client is
@@ -764,6 +829,7 @@ async function recoverTrackInternal(
   return await stitchSegmentChunks({
     sessionId,
     trackId,
+    audioRevision: track.audioRevision,
     segmentId: trackId,
     parts,
     maxStitchBytes: options.maxStitchBytes,

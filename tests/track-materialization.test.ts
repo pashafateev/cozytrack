@@ -7,6 +7,7 @@ type Track = {
   status: string;
   durationMs: number | null;
   partial?: boolean;
+  audioRevision?: number;
 };
 
 type TrackSegment = {
@@ -35,6 +36,11 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/db", () => ({
   db: {
+    // withSessionLock runs its callback inside db.$transaction.
+    $executeRaw: async () => 0,
+    async $transaction(fn: (tx: unknown) => unknown) {
+      return fn(this);
+    },
     track: {
       findUnique: vi.fn(async ({ where: { id } }: { where: { id: string } }) => {
         const track = mocks.tracks.get(id);
@@ -48,7 +54,7 @@ vi.mock("@/lib/db", () => ({
           where: {
             id: string;
             status?: { not?: string };
-            segments?: { none: { segmentIndex: { gt: number } } };
+            audioRevision?: number;
           };
           data: Partial<Track>;
         }) => {
@@ -60,13 +66,11 @@ vi.mock("@/lib/db", () => ({
           ) {
             return { count: 0 };
           }
-          const noneGt = where.segments?.none?.segmentIndex?.gt;
-          if (noneGt !== undefined) {
-            const hasNewer = Array.from(mocks.segments.values()).some(
-              (segment) =>
-                segment.trackId === where.id && segment.segmentIndex > noneGt,
-            );
-            if (hasNewer) return { count: 0 };
+          if (
+            "audioRevision" in where &&
+            existing.audioRevision !== where.audioRevision
+          ) {
+            return { count: 0 };
           }
           const updated = { ...existing, ...data };
           mocks.tracks.set(where.id, updated);
@@ -113,6 +117,9 @@ vi.mock("@/lib/db", () => ({
 vi.mock("@/lib/s3", () => ({
   getObjectBytes: mocks.readObjectBytes,
   putObjectBytes: mocks.writeObjectBytes,
+  deleteObject: vi.fn(async () => undefined),
+  newTrackBuildKey: (sessionId: string, trackId: string) =>
+    `sessions/${sessionId}/tracks/${trackId}/builds/new.webm`,
   trackRecordingKey: (sessionId: string, trackId: string) =>
     `sessions/${sessionId}/tracks/${trackId}/recording.webm`,
   trackSegmentSourceRecordingKey: (
@@ -142,6 +149,7 @@ function seedTrack(overrides: Partial<Track> = {}) {
     s3Key: "sessions/s1/tracks/track-1/recording.webm",
     status: "uploading",
     durationMs: null,
+    audioRevision: 1,
     ...overrides,
   });
 }
@@ -216,7 +224,7 @@ describe("materializeTrack", () => {
     expect(mocks.remuxSegments).not.toHaveBeenCalled();
   });
 
-  it("remuxes multiple completed segments into the logical track artifact", async () => {
+  it("remuxes multiple completed segments into a new file", async () => {
     seedTrack();
     seedSegment({ id: "track-1", segmentIndex: 0, durationMs: 1000 });
     seedSegment({ id: "segment-2", segmentIndex: 1, durationMs: 5000 });
@@ -229,24 +237,24 @@ describe("materializeTrack", () => {
 
     expect(mocks.remuxSegments).toHaveBeenCalledWith({
       sourceKeys: [
-        "sessions/s1/tracks/track-1/segments/track-1/recording.webm",
+        "sessions/s1/tracks/track-1/recording.webm",
         "sessions/s1/tracks/track-1/segments/segment-2/recording.webm",
       ],
-      outputKey: "sessions/s1/tracks/track-1/recording.webm",
+      outputKey: "sessions/s1/tracks/track-1/builds/new.webm",
     });
     expect(result).toMatchObject({
       status: "complete",
-      s3Key: "sessions/s1/tracks/track-1/recording.webm",
+      s3Key: "sessions/s1/tracks/track-1/builds/new.webm",
       segmentCount: 2,
     });
     expect(mocks.tracks.get("track-1")).toMatchObject({
       status: "complete",
-      s3Key: "sessions/s1/tracks/track-1/recording.webm",
+      s3Key: "sessions/s1/tracks/track-1/builds/new.webm",
       durationMs: 6000,
     });
   });
 
-  it("uses an immutable default segment source when rematerializing later segments", async () => {
+  it("prefers a default segment source set aside before the upload key was reused", async () => {
     seedTrack();
     seedSegment({ id: "track-1", segmentIndex: 0, durationMs: 1000 });
     seedSegment({ id: "segment-2", segmentIndex: 1, durationMs: 5000 });
@@ -259,7 +267,8 @@ describe("materializeTrack", () => {
     const thirdSegmentKey =
       "sessions/s1/tracks/track-1/segments/segment-3/recording.webm";
     const objects = new Map<string, Uint8Array>([
-      [defaultUploadKey, new Uint8Array([1])],
+      [defaultUploadKey, new Uint8Array([9])],
+      [defaultSourceKey, new Uint8Array([1])],
       [secondSegmentKey, new Uint8Array([2])],
       [thirdSegmentKey, new Uint8Array([3])],
     ]);
@@ -282,13 +291,10 @@ describe("materializeTrack", () => {
       remuxSegments: mocks.remuxSegments,
     });
 
-    expect(mocks.writeObjectBytes).toHaveBeenCalledWith(
-      defaultSourceKey,
-      new Uint8Array([1]),
-    );
+    expect(mocks.writeObjectBytes).not.toHaveBeenCalled();
     expect(mocks.remuxSegments).toHaveBeenLastCalledWith({
       sourceKeys: [defaultSourceKey, secondSegmentKey],
-      outputKey: defaultUploadKey,
+      outputKey: "sessions/s1/tracks/track-1/builds/new.webm",
     });
 
     seedSegment({ id: "segment-3", segmentIndex: 2, durationMs: 7000 });
@@ -305,7 +311,7 @@ describe("materializeTrack", () => {
     expect(mocks.readObjectBytes).not.toHaveBeenCalledWith(defaultUploadKey);
     expect(mocks.remuxSegments).toHaveBeenCalledWith({
       sourceKeys: [defaultSourceKey, secondSegmentKey, thirdSegmentKey],
-      outputKey: defaultUploadKey,
+      outputKey: "sessions/s1/tracks/track-1/builds/new.webm",
     });
   });
 
@@ -340,7 +346,11 @@ describe("materializeTrack", () => {
       seedSegment({ id: "segment-3", segmentIndex: 2, status: "recording" });
       const track = mocks.tracks.get("track-1");
       if (track) {
-        mocks.tracks.set("track-1", { ...track, status: "recording" });
+        mocks.tracks.set("track-1", {
+          ...track,
+          status: "recording",
+          audioRevision: 2,
+        });
       }
       throw new Error("ffmpeg failed");
     });
@@ -378,20 +388,14 @@ describe("materializeTrack", () => {
 
     expect(result).toMatchObject({
       status: "complete",
-      s3Key: "sessions/s1/tracks/track-1/recording.webm",
+      s3Key: "sessions/s1/tracks/track-1/segments/segment-2/recording.webm",
       segmentCount: 1,
     });
-    expect(mocks.readObjectBytes).toHaveBeenCalledWith(
-      "sessions/s1/tracks/track-1/segments/segment-2/recording.webm",
-    );
-    expect(mocks.writeObjectBytes).toHaveBeenCalledWith(
-      "sessions/s1/tracks/track-1/recording.webm",
-      new Uint8Array([1, 2, 3]),
-    );
+    expect(mocks.writeObjectBytes).not.toHaveBeenCalled();
     expect(mocks.remuxSegments).not.toHaveBeenCalled();
     expect(mocks.tracks.get("track-1")).toMatchObject({
       status: "complete",
-      s3Key: "sessions/s1/tracks/track-1/recording.webm",
+      s3Key: "sessions/s1/tracks/track-1/segments/segment-2/recording.webm",
       durationMs: 5000,
       partial: true,
     });

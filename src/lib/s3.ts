@@ -141,6 +141,11 @@ export function trackSegmentFullRecordingKey(
   return `sessions/${sessionId}/tracks/${trackId}/segments/${segmentId}/full-recording.webm`;
 }
 
+/** A new place for a track joined from several segments. Never reused. */
+export function newTrackBuildKey(sessionId: string, trackId: string): string {
+  return `${trackPrefix(sessionId, trackId)}builds/${crypto.randomUUID()}.webm`;
+}
+
 export function sessionPrefix(sessionId: string): string {
   return `sessions/${sessionId}/`;
 }
@@ -374,6 +379,10 @@ export async function putObjectBytes(
       ContentType: "audio/webm",
     })
   );
+}
+
+export async function deleteObject(key: string): Promise<void> {
+  await deleteObjects([key]);
 }
 
 async function deleteObjects(keysToDelete: string[]): Promise<void> {

@@ -22,8 +22,15 @@ export async function POST(req: NextRequest) {
 
     const stuck = await db.track.findMany({
       where: {
-        status: { not: "complete" },
         updatedAt: { lt: cutoff },
+        OR: [
+          { status: { not: "complete" } },
+          // Finished, but its newest audio was never published (issue #232).
+          {
+            publishedRevision: { lt: db.track.fields.audioRevision },
+            s3PurgedAt: null,
+          },
+        ],
       },
       select: { id: true },
       orderBy: { updatedAt: "asc" },

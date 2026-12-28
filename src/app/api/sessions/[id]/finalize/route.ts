@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { BUILD_STATE_SELECT, isBuildOwed } from "@/lib/audio-revision";
 import { db } from "@/lib/db";
 import { withSessionLock } from "@/lib/session-lock";
 import { recoverTrack } from "@/lib/recovery";
@@ -30,7 +31,13 @@ export async function POST(
     }
 
     if (session.status !== "ready") {
-      const stuck = session.tracks.filter((t) => t.status !== "complete");
+      const stuck = (
+        await db.track.findMany({
+          where: { sessionId: id },
+          orderBy: { createdAt: "asc" },
+          select: { id: true, status: true, ...BUILD_STATE_SELECT },
+        })
+      ).filter((t) => t.status !== "complete" || isBuildOwed(t));
 
       // Layer B (issue #56): before reporting pending tracks back to the
       // client, attempt server-side recovery of orphaned chunks. The 30s
