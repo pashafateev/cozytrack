@@ -216,8 +216,13 @@ not extend upload authorization indefinitely.
 
 ### Sending recordings
 
-None of this has been run on a phone yet; it is covered by the core tests in
-`tests/mobile/recording-sender.test.ts` only.
+Run on the Galaxy A15 on 2026-12-27: a recording stopped while the server was
+unreachable was sent 2 seconds after the server came back, without rejoining
+the room; one left unsent when the app was closed was sent 5 seconds after the
+app was reopened, without joining; and a cut-short recording was sent with
+Retry from the join screen. The later retry delays, the 12-attempt limit,
+expired sign-in and refusals have not been run on a phone; they are covered by
+the core tests in `tests/mobile/recording-sender.test.ts` only.
 
 - Sending does not need the room, the call, or microphone permission. One
   sender runs for as long as the app is open. It starts when the app starts, and
