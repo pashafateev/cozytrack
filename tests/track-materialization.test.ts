@@ -34,6 +34,9 @@ const mocks = vi.hoisted(() => ({
   >(),
 }));
 
+// Whether a file can be played has its own tests; here every file can.
+vi.mock("@/lib/audio-check", () => ({ isReadableAudio: async () => true }));
+
 vi.mock("@/lib/db", () => ({
   db: {
     // withSessionLock runs its callback inside db.$transaction.
@@ -79,6 +82,22 @@ vi.mock("@/lib/db", () => ({
       ),
     },
     trackSegment: {
+      updateMany: vi.fn(
+        async ({
+          where,
+          data,
+        }: {
+          where: { id: string | { in: string[] }; recoveredFromChunks?: boolean };
+          data: Partial<TrackSegment>;
+        }) => {
+          // Publishing only touches segments rebuilt from chunks: none here.
+          if (typeof where.id !== "string") return { count: 0 };
+          const existing = mocks.segments.get(where.id);
+          if (!existing) return { count: 0 };
+          mocks.segments.set(where.id, { ...existing, ...data });
+          return { count: 1 };
+        },
+      ),
       findMany: vi.fn(
         async ({
           where: { trackId },
@@ -115,6 +134,7 @@ vi.mock("@/lib/db", () => ({
 }));
 
 vi.mock("@/lib/s3", () => ({
+  openObject: async () => ({ size: 3, body: [new Uint8Array(3)] }),
   getObjectBytes: mocks.readObjectBytes,
   putObjectBytes: mocks.writeObjectBytes,
   deleteObject: vi.fn(async () => undefined),

@@ -8,10 +8,13 @@ type Row = Record<string, unknown>;
 const mocks = vi.hoisted(() => ({
   track: null as Row | null,
   segment: null as Row | null,
-  measureSegmentRecording: vi.fn(),
+  measureRecordingFile: vi.fn(),
   materializeTrack: vi.fn(),
-  sourceExists: vi.fn(async () => false),
+  storedKeys: [] as string[],
 }));
+
+// Whether a file can be played has its own tests; here every file can.
+vi.mock("@/lib/audio-check", () => ({ isReadableAudio: async () => true }));
 
 vi.mock("@/lib/db", () => ({
   db: {
@@ -22,6 +25,7 @@ vi.mock("@/lib/db", () => ({
     },
     track: {
       findUnique: vi.fn(async () => (mocks.track ? { ...mocks.track } : null)),
+      findUniqueOrThrow: vi.fn(async () => ({ ...mocks.track })),
       updateMany: vi.fn(async ({ where, data }: { where: Row; data: Row }) => {
         if (typeof where.status === "string" && mocks.track?.status !== where.status) {
           return { count: 0 };
@@ -32,6 +36,7 @@ vi.mock("@/lib/db", () => ({
     },
     trackSegment: {
       findUnique: vi.fn(async () => (mocks.segment ? { ...mocks.segment } : null)),
+      findUniqueOrThrow: vi.fn(async () => ({ ...mocks.segment })),
       findMany: vi.fn(async () => (mocks.segment ? [{ ...mocks.segment }] : [])),
       update: vi.fn(async ({ where, data }: { where: Row; data: Row }) => {
         // Mirror Prisma: a filter beside the id that no longer matches means
@@ -64,7 +69,16 @@ vi.mock("@/lib/auth", () => ({
 
 vi.mock("@/lib/s3", () => ({
   deleteTrackSegmentChunks: vi.fn(async () => undefined),
-  trackSegmentSourceRecordingExists: mocks.sourceExists,
+  openObject: async (key: string) =>
+    mocks.storedKeys.includes(key) ? { size: 4, body: [new Uint8Array(4)] } : null,
+  listSegmentUploads: async () => [],
+  listTrackSegmentChunkParts: async () => [],
+  isStitchedKey: (key: string) => key === "stitched.webm",
+  trackSegmentRecordingKey: () => "recording.webm",
+  trackSegmentSourceRecordingKey: () => "source.webm",
+  trackSegmentFullRecordingKey: () => "full-recording.webm",
+  trackSegmentRecordingExists: async () => mocks.storedKeys.includes("recording.webm"),
+  trackSegmentSourceRecordingExists: async () => mocks.storedKeys.includes("source.webm"),
 }));
 
 vi.mock("@/lib/track-materialization", () => ({
@@ -76,7 +90,7 @@ vi.mock("@/lib/recovery", () => ({
 }));
 
 vi.mock("@/lib/recording-media", () => ({
-  measureSegmentRecording: mocks.measureSegmentRecording,
+  measureRecordingFile: mocks.measureRecordingFile,
 }));
 
 import { NextRequest } from "next/server";
@@ -117,12 +131,11 @@ beforeEach(() => {
     recoveredFromChunks: false,
   };
   mocks.materializeTrack.mockResolvedValue({ status: "complete" });
-  mocks.measureSegmentRecording.mockResolvedValue({
+  mocks.measureRecordingFile.mockResolvedValue({
     encodedMediaDurationMs: 4_617_578,
     encoderFamily: "webkit",
-    measuredFrom: "logical",
   });
-  mocks.sourceExists.mockResolvedValue(false);
+  mocks.storedKeys = ["recording.webm"];
 });
 
 describe("POST /api/upload/complete capture stats", () => {
@@ -154,8 +167,8 @@ describe("POST /api/upload/complete capture stats", () => {
       encodedMediaDurationMs: 4_617_578,
       encoderFamily: "webkit",
     });
-    expect(mocks.measureSegmentRecording).toHaveBeenCalledWith(
-      "s1", "t1", "t1", SAFARI_UA, { signal: expect.any(AbortSignal) },
+    expect(mocks.measureRecordingFile).toHaveBeenCalledWith(
+      "recording.webm", SAFARI_UA, { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -163,7 +176,7 @@ describe("POST /api/upload/complete capture stats", () => {
     // Once a segment is complete, materialization may replace the file at its
     // key with the merged track. The measurement must come first.
     let statusWhenMeasured: unknown;
-    mocks.measureSegmentRecording.mockImplementation(async () => {
+    mocks.measureRecordingFile.mockImplementation(async () => {
       statusWhenMeasured = mocks.segment?.status;
       return { encodedMediaDurationMs: 2459, encoderFamily: "chrome" };
     });
@@ -201,8 +214,8 @@ describe("POST /api/upload/complete capture stats", () => {
       encoderFamily: "webkit",
     });
     expect(mocks.segment).not.toHaveProperty("driftPpm");
-    expect(mocks.measureSegmentRecording).toHaveBeenCalledWith(
-      "s1", "t1", "t1", null, { signal: expect.any(AbortSignal) },
+    expect(mocks.measureRecordingFile).toHaveBeenCalledWith(
+      "recording.webm", null, { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -223,7 +236,7 @@ describe("POST /api/upload/complete capture stats", () => {
 
   it("completes the segment when measuring the stored file fails", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    mocks.measureSegmentRecording.mockRejectedValue(new Error("storage unavailable"));
+    mocks.measureRecordingFile.mockRejectedValue(new Error("storage unavailable"));
 
     const res = await complete({ durationMs: 2500 });
 
@@ -233,7 +246,7 @@ describe("POST /api/upload/complete capture stats", () => {
   });
 
   it("does not complete a segment that recovery failed while it was being measured", async () => {
-    mocks.measureSegmentRecording.mockImplementation(async () => {
+    mocks.measureRecordingFile.mockImplementation(async () => {
       // Recovery marks the segment terminal while storage is being read.
       mocks.segment = { ...mocks.segment, status: "failed" };
       return { encodedMediaDurationMs: 2459, encoderFamily: "chrome" };
@@ -248,12 +261,15 @@ describe("POST /api/upload/complete capture stats", () => {
   });
 
   it("keeps the full report when recovery completes an intact upload during measurement", async () => {
-    mocks.measureSegmentRecording.mockImplementation(async () => {
+    mocks.measureRecordingFile.mockImplementation(async () => {
       // A newer segment's completion recovers this one meanwhile, from the
       // browser's own stored file: complete, not marked as rebuilt, and with
       // no duration or capture stats.
-      mocks.segment = { ...mocks.segment, status: "complete", completedAt: new Date(0) };
-      return { encodedMediaDurationMs: 2459, encoderFamily: "chrome", measuredFrom: "logical" };
+      mocks.segment = {
+        ...mocks.segment, status: "complete", completedAt: new Date(0),
+        audioKey: "recording.webm", audioOrigin: "recorder",
+      };
+      return { encodedMediaDurationMs: 2459, encoderFamily: "chrome" };
     });
 
     const res = await complete({ durationMs: 2500, captureStats: FULL_STATS });
@@ -272,37 +288,42 @@ describe("POST /api/upload/complete capture stats", () => {
     });
   });
 
-  it("keeps only the recorder's own figures when recovery rebuilds and completes the segment during measurement", async () => {
-    mocks.measureSegmentRecording.mockImplementation(async () => {
+  it("uses the upload and its whole report when recovery completes the segment from chunks during measurement", async () => {
+    mocks.measureRecordingFile.mockImplementation(async () => {
       mocks.segment = {
         ...mocks.segment,
         status: "complete",
         recoveredFromChunks: true,
+        audioKey: "stitched.webm",
+        audioOrigin: "chunks",
         completedAt: new Date(0),
       };
-      return { encodedMediaDurationMs: 1900, encoderFamily: "chrome", measuredFrom: "source" };
+      return { encodedMediaDurationMs: 2459, encoderFamily: "chrome" };
     });
 
     const res = await complete({ durationMs: 2500, captureStats: FULL_STATS });
 
     expect(res.status).toBe(200);
     expect(mocks.segment).toMatchObject({
+      ...FULL_STATS,
+      status: "complete",
+      audioKey: "recording.webm",
+      audioOrigin: "recorder",
       durationMs: 2500,
-      captureWallDurationMs: 2480,
-      recorderUserAgent: SAFARI_UA,
+      encodedMediaDurationMs: 2459,
+      encoderFamily: "chrome",
     });
-    for (const field of ["driftPpm", "driftStdErrPpm", "encodedMediaDurationMs", "encoderFamily"]) {
-      expect(mocks.segment).not.toHaveProperty(field);
-    }
+    expect(mocks.materializeTrack).toHaveBeenCalledWith("t1");
   });
 
   it("does not erase stats a concurrent request saved without a duration", async () => {
-    mocks.measureSegmentRecording.mockImplementation(async () => {
+    mocks.measureRecordingFile.mockImplementation(async () => {
       // Another request from the recorder completed the segment meanwhile. It
       // carried capture stats but no duration.
       mocks.segment = {
         ...mocks.segment,
         status: "complete",
+        audioKey: "recording.webm", audioOrigin: "recorder",
         durationMs: null,
         captureWallDurationMs: 2480,
         driftSampleCount: 3,
@@ -324,11 +345,12 @@ describe("POST /api/upload/complete capture stats", () => {
   });
 
   it("does not overwrite a partial report a concurrent request saved", async () => {
-    mocks.measureSegmentRecording.mockImplementation(async () => {
+    mocks.measureRecordingFile.mockImplementation(async () => {
       // The first request's report held only the drift figures.
       mocks.segment = {
         ...mocks.segment,
         status: "complete",
+        audioKey: "recording.webm", audioOrigin: "recorder",
         driftPpm: -520,
         driftStdErrPpm: 2,
       };
@@ -347,8 +369,11 @@ describe("POST /api/upload/complete capture stats", () => {
   });
 
   it("carries on when a concurrent request completed the segment during measurement", async () => {
-    mocks.measureSegmentRecording.mockImplementation(async () => {
-      mocks.segment = { ...mocks.segment, status: "complete", durationMs: 2400 };
+    mocks.measureRecordingFile.mockImplementation(async () => {
+      mocks.segment = {
+        ...mocks.segment, status: "complete", durationMs: 2400,
+        audioKey: "recording.webm", audioOrigin: "recorder",
+      };
       return { encodedMediaDurationMs: 2459, encoderFamily: "chrome" };
     });
 
@@ -367,8 +392,8 @@ describe("POST /api/upload/complete capture stats", () => {
       let signal: AbortSignal | undefined;
       // A read that never returns: the upload itself succeeded, so the
       // segment must still complete once the measurement budget is spent.
-      mocks.measureSegmentRecording.mockImplementation(
-        (_s: string, _t: string, _g: string, _ua: string | null, deps: { signal: AbortSignal }) => {
+      mocks.measureRecordingFile.mockImplementation(
+        (_key: string, _ua: string | null, deps: { signal: AbortSignal }) => {
           signal = deps.signal;
           return new Promise(() => {});
         },
@@ -388,41 +413,10 @@ describe("POST /api/upload/complete capture stats", () => {
     }
   });
 
-  it("publishes only the recorder's own figures for a segment recovery is rebuilding from chunks", async () => {
-    // Recovery has marked the segment as rebuilt from chunk parts, written
-    // its stitched file, and not yet marked the segment complete. This
-    // request measures that stitched file and wins the status update.
-    mocks.measureSegmentRecording.mockImplementation(async () => {
-      mocks.segment = { ...mocks.segment, recoveredFromChunks: true };
-      return { encodedMediaDurationMs: 1900, encoderFamily: "chrome", measuredFrom: "source" };
-    });
-
-    const res = await complete({ durationMs: 2500, captureStats: FULL_STATS });
-
-    expect(res.status).toBe(200);
-    // Complete, with what describes the recorder...
-    expect(mocks.segment).toMatchObject({
-      status: "complete",
-      recoveredFromChunks: true,
-      durationMs: 2500,
-      captureWallDurationMs: 2480,
-      recorderUserAgent: SAFARI_UA,
-    });
-    // ...and nothing that describes the browser's upload, which is no longer
-    // the audio this segment holds.
-    for (const field of [
-      "encodedMediaDurationMs", "encoderFamily", "driftPpm", "driftStdErrPpm",
-      "driftSampleCount", "driftSpanMs", "driftEndpointPpm",
-    ]) {
-      expect(mocks.segment).not.toHaveProperty(field);
-    }
-    expect(mocks.materializeTrack).toHaveBeenCalledWith("t1");
-  });
-
   it("returns 409 when recovery fails a chunk-rebuilt segment during the request", async () => {
-    mocks.measureSegmentRecording.mockImplementation(async () => {
+    mocks.measureRecordingFile.mockImplementation(async () => {
       mocks.segment = { ...mocks.segment, recoveredFromChunks: true, status: "failed" };
-      return { encodedMediaDurationMs: null, encoderFamily: null, measuredFrom: null };
+      return { encodedMediaDurationMs: null, encoderFamily: null };
     });
 
     const res = await complete({ durationMs: 2500, captureStats: FULL_STATS });
@@ -431,24 +425,23 @@ describe("POST /api/upload/complete capture stats", () => {
     expect(mocks.segment).toMatchObject({ status: "failed" });
   });
 
-  it("keeps valid figures when materialization preserves the same upload at the source key", async () => {
-    // A concurrent completion copies this segment's own upload to its
-    // preserved source key. The bytes are the same: nothing is stale.
-    mocks.sourceExists.mockResolvedValue(true);
+  it("measures the copy of the upload that an earlier version set aside", async () => {
+    mocks.storedKeys = ["source.webm", "recording.webm"];
 
     const res = await complete({ durationMs: 2500, captureStats: FULL_STATS });
 
     expect(res.status).toBe(200);
     expect(mocks.segment).toMatchObject({
       status: "complete",
+      audioKey: "source.webm",
       driftPpm: -520,
       driftStdErrPpm: 2,
       encodedMediaDurationMs: 4_617_578,
       encoderFamily: "webkit",
     });
-    expect(mocks.segment).not.toHaveProperty("measuredFrom");
-    // No storage round trip stands between the measurement and completion.
-    expect(mocks.sourceExists).not.toHaveBeenCalled();
+    expect(mocks.measureRecordingFile).toHaveBeenCalledWith(
+      "source.webm", SAFARI_UA, { signal: expect.any(AbortSignal) },
+    );
   });
 
   it("keeps the full report when recovery completed an intact upload before the request arrived", async () => {
@@ -509,7 +502,7 @@ describe("POST /api/upload/complete capture stats", () => {
     ]) {
       expect(mocks.segment).not.toHaveProperty(field);
     }
-    expect(mocks.measureSegmentRecording).not.toHaveBeenCalled();
+    expect(mocks.measureRecordingFile).not.toHaveBeenCalled();
   });
 
   it("does not re-measure a segment that was already complete", async () => {
@@ -520,6 +513,6 @@ describe("POST /api/upload/complete capture stats", () => {
 
     expect(res.status).toBe(200);
     expect(mocks.segment).toMatchObject({ driftPpm: -520 });
-    expect(mocks.measureSegmentRecording).not.toHaveBeenCalled();
+    expect(mocks.measureRecordingFile).not.toHaveBeenCalled();
   });
 });

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import ffmpegStaticPath from "ffmpeg-static";
+import { isReadableAudio } from "@/lib/audio-check";
 import {
   BUILD_STATE_SELECT,
   isBuildOwed,
@@ -15,23 +16,20 @@ import {
   getObjectBytes,
   newTrackBuildKey,
   putObjectBytes,
-  trackSegmentFullRecordingKey,
-  trackSegmentRecordingExists,
-  trackSegmentRecordingKey,
-  trackSegmentSourceRecordingExists,
-  trackSegmentSourceRecordingKey,
 } from "@/lib/s3";
+import {
+  resolveSegmentAudio,
+  SEGMENT_AUDIO_SELECT,
+  type SegmentAudioRow,
+} from "@/lib/segment-audio";
 import { withSessionLock } from "@/lib/session-lock";
 
 const execFileAsync = promisify(execFile);
 
-type CompletedSegment = {
-  id: string;
+type CompletedSegment = SegmentAudioRow & {
   segmentIndex: number;
   status: string;
   durationMs: number | null;
-  // The recorder's full recording replaced a version rebuilt from chunks.
-  fullRecordingReceivedAt: Date | null;
 };
 
 export type MaterializationStatus =
@@ -64,29 +62,6 @@ export type MaterializeTrackDeps = {
   allowIncompleteLatest?: boolean | "if-finished";
   skipMissingSegments?: boolean;
 };
-
-/** Where a segment's audio is stored, or null if there is none. */
-async function findSegmentAudio(
-  sessionId: string,
-  trackId: string,
-  segment: CompletedSegment,
-): Promise<string | null> {
-  if (segment.fullRecordingReceivedAt) {
-    return trackSegmentFullRecordingKey(sessionId, trackId, segment.id);
-  }
-  // The first segment uploads to recording.webm. On tracks joined before
-  // issue #232 that file is the joined track and the upload was set aside at
-  // the source key, which is also where recovery puts a segment it stitched.
-  if (
-    segment.id === trackId &&
-    (await trackSegmentSourceRecordingExists(sessionId, trackId, segment.id))
-  ) {
-    return trackSegmentSourceRecordingKey(sessionId, trackId, segment.id);
-  }
-  return (await trackSegmentRecordingExists(sessionId, trackId, segment.id))
-    ? trackSegmentRecordingKey(sessionId, trackId, segment.id)
-    : null;
-}
 
 function totalDurationMs(segments: CompletedSegment[]): number | null {
   if (segments.some((segment) => segment.durationMs === null)) {
@@ -139,7 +114,11 @@ async function remuxWebmSegments(
       ],
     );
 
-    await deps.writeObjectBytes(input.outputKey, await readFile(outputPath));
+    const output = await readFile(outputPath);
+    if (!(await isReadableAudio(output))) {
+      throw new Error("the joined track cannot be read");
+    }
+    await deps.writeObjectBytes(input.outputKey, output);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -157,7 +136,8 @@ async function publish(input: {
   s3Key: string;
   durationMs: number | null;
   newlyPartial: boolean;
-  usedSegments: CompletedSegment[];
+  // The segments whose audio is the recorder's own file.
+  recorderSegmentIds: string[];
   everySegmentUsed: boolean;
 }): Promise<boolean> {
   const { sessionId, trackId, audioRevision } = input;
@@ -175,13 +155,10 @@ async function publish(input: {
     });
     if (published.count === 0) return false;
 
-    const received = input.usedSegments
-      .filter((segment) => segment.fullRecordingReceivedAt)
-      .map((segment) => segment.id);
-    if (received.length === 0) return true;
+    if (input.recorderSegmentIds.length === 0) return true;
     // Only now do these segments' full recordings replace the rebuilt audio.
     const replaced = await tx.trackSegment.updateMany({
-      where: { id: { in: received }, recoveredFromChunks: true },
+      where: { id: { in: input.recorderSegmentIds }, recoveredFromChunks: true },
       data: { recoveredFromChunks: false },
     });
     if (replaced.count === 0) return true;
@@ -243,6 +220,7 @@ export async function materializeTrack(
         s3Key: true,
         status: true,
         durationMs: true,
+        oldKeyReused: true,
         ...BUILD_STATE_SELECT,
       },
     });
@@ -255,11 +233,10 @@ export async function materializeTrack(
       where: { trackId },
       orderBy: { segmentIndex: "asc" },
       select: {
-        id: true,
+        ...SEGMENT_AUDIO_SELECT,
         status: true,
         durationMs: true,
         segmentIndex: true,
-        fullRecordingReceivedAt: true,
       },
     });
     const latestSegment = segments[segments.length - 1];
@@ -315,16 +292,25 @@ export async function materializeTrack(
     const { audioRevision } = track;
     const usedSegments: CompletedSegment[] = [];
     const sourceKeys: string[] = [];
+    const recorderSegmentIds: string[] = [];
+    let unusable: string | null = null;
     let buildKey: string | null = null;
     // Outside the try: storage that cannot answer says nothing about the audio.
     for (const segment of completedSegments) {
-      const key = await findSegmentAudio(track.sessionId, trackId, segment);
-      if (!key) continue;
+      const audio = await resolveSegmentAudio(track, segment);
+      if (audio === "none") continue;
+      if (audio === "unusable") {
+        unusable = segment.id;
+        break;
+      }
       usedSegments.push(segment);
-      sourceKeys.push(key);
+      sourceKeys.push(audio.key);
+      if (audio.origin === "recorder") recorderSegmentIds.push(segment.id);
     }
     let failed = false;
     try {
+      // ffmpeg would leave such a segment out of the track without a word.
+      if (unusable) throw new Error(`the audio of segment ${unusable} is unusable`);
       // For example a slot concluded after its recorder never started.
       if (
         sourceKeys.length === 0 ||
@@ -373,7 +359,7 @@ export async function materializeTrack(
       durationMs,
       newlyPartial:
         Boolean(deps.partial) || usedSegments.length < completedSegments.length,
-      usedSegments,
+      recorderSegmentIds,
       everySegmentUsed: usedSegments.length === segments.length,
     });
     if (published) {

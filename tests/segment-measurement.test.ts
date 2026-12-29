@@ -2,23 +2,16 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// measureSegmentRecording must describe one browser segment, even while a
-// concurrent completion is materializing the logical track over the same key.
+// measureRecordingFile describes the one stored file it is given.
 
 const mocks = vi.hoisted(() => ({
   objects: new Map<string, Uint8Array>(),
-  sourceExists: vi.fn<() => Promise<boolean>>(),
   getObjectRange: vi.fn(),
 }));
 
-vi.mock("@/lib/s3", () => ({
-  trackSegmentRecordingKey: (s: string, t: string, g: string) => `logical/${s}/${t}/${g}`,
-  trackSegmentSourceRecordingKey: (s: string, t: string, g: string) => `source/${s}/${t}/${g}`,
-  trackSegmentSourceRecordingExists: mocks.sourceExists,
-  getObjectRange: mocks.getObjectRange,
-}));
+vi.mock("@/lib/s3", () => ({ getObjectRange: mocks.getObjectRange }));
 
-import { measureSegmentRecording } from "@/lib/recording-media";
+import { measureRecordingFile } from "@/lib/recording-media";
 
 function fixtureBytes(name: string): Uint8Array {
   return new Uint8Array(
@@ -36,45 +29,23 @@ beforeEach(() => {
   });
 });
 
-describe("measureSegmentRecording", () => {
-  it("measures the segment's own file at the logical key when no source copy exists", async () => {
-    mocks.objects.set("logical/s/t/t", fixtureBytes("chromium"));
-    mocks.sourceExists.mockResolvedValue(false);
+describe("measureRecordingFile", () => {
+  it("measures the file at the key it is given", async () => {
+    mocks.objects.set("upload", fixtureBytes("chromium"));
 
-    expect(await measureSegmentRecording("s", "t", "t", null)).toEqual({
+    expect(await measureRecordingFile("upload", null)).toEqual({
       encodedMediaDurationMs: 2459,
       encoderFamily: "chrome",
-      measuredFrom: "logical",
     });
   });
 
-  it("re-measures from the preserved source when materialization lands mid-measurement", async () => {
-    // Before: only the logical key, holding the raw browser segment. While the
-    // measurement runs, a concurrent completion preserves that raw file at the
-    // source key and overwrites the logical key with the merged track (here
-    // the WebKit fixture stands in for the merged file).
-    mocks.objects.set("logical/s/t/t", fixtureBytes("webkit"));
-    mocks.objects.set("source/s/t/t", fixtureBytes("chromium"));
-    mocks.sourceExists.mockResolvedValueOnce(false).mockResolvedValue(true);
-
-    expect(await measureSegmentRecording("s", "t", "t", null)).toEqual({
-      encodedMediaDurationMs: 2459,
-      encoderFamily: "chrome",
-      measuredFrom: "source",
-    });
-  });
-
-  it("reports nothing when the file changes between reads", async () => {
-    mocks.sourceExists.mockResolvedValue(false);
+  it("gives up when the file changes between reads", async () => {
     mocks.getObjectRange.mockRejectedValue(
       Object.assign(new Error("PreconditionFailed"), { $metadata: { httpStatusCode: 412 } }),
     );
 
-    expect(await measureSegmentRecording("s", "t", "t", null)).toEqual({
-      encodedMediaDurationMs: null,
-      encoderFamily: null,
-      measuredFrom: null,
-    });
+    // The caller completes the segment without the figures.
+    await expect(measureRecordingFile("upload", null)).rejects.toThrow("PreconditionFailed");
   });
 
   it("reports no duration when the file's timestamps are implausibly large", async () => {
@@ -88,7 +59,7 @@ describe("measureSegmentRecording", () => {
       ...block,
     ];
     mocks.objects.set(
-      "logical/s/t/t",
+      "upload",
       new Uint8Array([
         0x1a, 0x45, 0xdf, 0xa3, 0x80,
         0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -96,20 +67,9 @@ describe("measureSegmentRecording", () => {
         ...cluster([0x01, 0x00, 0x00, 0x00, 0x00, 0x00]),
       ]),
     );
-    mocks.sourceExists.mockResolvedValue(false);
 
-    const measured = await measureSegmentRecording("s", "t", "t", null);
+    const measured = await measureRecordingFile("upload", null);
 
     expect(measured.encodedMediaDurationMs).toBeNull();
-  });
-
-  it("reports nothing for a segment with no stored file", async () => {
-    mocks.sourceExists.mockResolvedValue(false);
-
-    expect(await measureSegmentRecording("s", "t", "t", null)).toEqual({
-      encodedMediaDurationMs: null,
-      encoderFamily: null,
-      measuredFrom: null,
-    });
   });
 });

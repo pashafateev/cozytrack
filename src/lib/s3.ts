@@ -141,6 +141,51 @@ export function trackSegmentFullRecordingKey(
   return `sessions/${sessionId}/tracks/${trackId}/segments/${segmentId}/full-recording.webm`;
 }
 
+/** Where files of one segment go that have a key of their own. */
+function segmentFilesPrefix(
+  sessionId: string,
+  trackId: string,
+  segmentId: string
+): string {
+  return `${trackPrefix(sessionId, trackId)}segments/${segmentId}/`;
+}
+
+/** A new place for a segment rebuilt from its chunk parts. Never reused. */
+export function newStitchedKey(
+  sessionId: string,
+  trackId: string,
+  segmentId: string
+): string {
+  return `${segmentFilesPrefix(sessionId, trackId, segmentId)}stitched/${crypto.randomUUID()}.webm`;
+}
+
+/** Whether a key was made by `newStitchedKey`. */
+export function isStitchedKey(key: string): boolean {
+  return key.includes("/stitched/");
+}
+
+/**
+ * The recorder's uploads that have a key of their own, newest first:
+ * `uploads/{uuid}/recording.webm`. Nothing writes there yet; reading it first
+ * makes it safe to start.
+ */
+export async function listSegmentUploads(
+  sessionId: string,
+  trackId: string,
+  segmentId: string
+): Promise<string[]> {
+  const response = await s3.send(
+    new ListObjectsV2Command({
+      Bucket: bucket,
+      Prefix: `${segmentFilesPrefix(sessionId, trackId, segmentId)}uploads/`,
+    })
+  );
+  return (response.Contents ?? [])
+    .filter((object) => object.Key?.endsWith("/recording.webm"))
+    .sort((a, b) => (b.LastModified?.getTime() ?? 0) - (a.LastModified?.getTime() ?? 0))
+    .map((object) => object.Key!);
+}
+
 /** A new place for a track joined from several segments. Never reused. */
 export function newTrackBuildKey(sessionId: string, trackId: string): string {
   return `${trackPrefix(sessionId, trackId)}builds/${crypto.randomUUID()}.webm`;
@@ -234,25 +279,28 @@ async function objectExists(key: string): Promise<boolean> {
   return (await headObject(key)) !== null;
 }
 
-async function headObject(key: string): Promise<{ size?: number } | null> {
+async function headObject(
+  key: string,
+): Promise<{ size?: number; etag?: string } | null> {
   try {
     const head = await s3.send(
       new HeadObjectCommand({ Bucket: bucket, Key: key }),
     );
-    return { size: head?.ContentLength };
+    return { size: head?.ContentLength, etag: head?.ETag };
   } catch (error) {
-    if (error instanceof NotFound || error instanceof NoSuchKey) {
-      return null;
-    }
-    // Some S3 implementations surface 404 as a generic error with the right
-    // status code instead of NotFound. Don't swallow other failures.
-    const status = (error as { $metadata?: { httpStatusCode?: number } })
-      ?.$metadata?.httpStatusCode;
-    if (status === 404) {
-      return null;
-    }
+    if (isMissingObject(error)) return null;
     throw error;
   }
+}
+
+function isMissingObject(error: unknown): boolean {
+  if (error instanceof NotFound || error instanceof NoSuchKey) return true;
+  // Some S3 implementations surface 404 as a generic error with the right
+  // status code instead of NotFound. Don't swallow other failures.
+  return (
+    (error as { $metadata?: { httpStatusCode?: number } })?.$metadata
+      ?.httpStatusCode === 404
+  );
 }
 
 export async function trackRecordingExists(
@@ -280,39 +328,23 @@ export async function trackSegmentSourceRecordingExists(
   );
 }
 
-export async function trackSegmentFullRecordingState(
-  sessionId: string,
-  trackId: string,
-  segmentId: string
-): Promise<"missing" | "invalid" | "stored"> {
-  const key = trackSegmentFullRecordingKey(sessionId, trackId, segmentId);
-  const head = await headObject(key);
-  if (!head) return "missing";
-  if (head.size === 0) return "invalid";
-
-  // The full WebM is the concatenation of the recorder's original chunks.
-  // It needs the EBML header and cannot be smaller than the subset received
-  // for THIS segment. The logical track can contain other segments as well.
-  const { bytes } = await getObjectRange(key, 0, 3);
-  if (bytes.length !== 4 || Buffer.from(bytes).readUInt32BE() !== 0x1a45dfa3) {
-    return "invalid";
-  }
-  const parts = await listTrackSegmentChunkParts(sessionId, trackId, segmentId);
-  const knownBytes = parts.reduce((sum, part) => sum + part.size, 0);
-  return head.size !== undefined && head.size < knownBytes ? "invalid" : "stored";
-}
-
-// Called under the session lock after a second validation. Keep any nonempty
-// fragment for manual recovery under the session's normal purge prefix. If
-// the copy fails, leave the create-only object in place.
+/**
+ * Moves a full recording that turned out unusable out of the way, since its
+ * create-only key would refuse every later upload. `etag` is the version that
+ * was checked: a good upload that took its place meanwhile is left alone. Any
+ * nonempty file is kept for manual recovery under the session's normal purge
+ * prefix. If the copy fails, the original stays. Call it under the session
+ * lock.
+ */
 export async function retireInvalidFullRecording(
   sessionId: string,
   trackId: string,
-  segmentId: string
+  segmentId: string,
+  etag: string | undefined
 ): Promise<void> {
   const key = trackSegmentFullRecordingKey(sessionId, trackId, segmentId);
   const head = await headObject(key);
-  if (!head) return;
+  if (!head || head.etag !== etag) return;
   if (head.size !== 0) {
     await s3.send(new CopyObjectCommand({
       Bucket: bucket,
@@ -321,6 +353,31 @@ export async function retireInvalidFullRecording(
     }));
   }
   await deleteObjects([key]);
+}
+
+/** Reads an object piece by piece, or returns null if there is none. */
+export async function openObject(key: string): Promise<{
+  size: number;
+  etag?: string;
+  body: AsyncIterable<Uint8Array>;
+} | null> {
+  try {
+    const response = await s3.send(
+      new GetObjectCommand({ Bucket: bucket, Key: key })
+    );
+    if (!response.Body || response.ContentLength === undefined) {
+      throw new Error(`S3 object ${key} returned empty body`);
+    }
+    return {
+      size: response.ContentLength,
+      etag: response.ETag,
+      // In Node the body is a Readable, which the SDK's type leaves open.
+      body: response.Body as unknown as AsyncIterable<Uint8Array>,
+    };
+  } catch (error) {
+    if (isMissingObject(error)) return null;
+    throw error;
+  }
 }
 
 export async function getObjectBytes(key: string): Promise<Uint8Array> {

@@ -32,11 +32,14 @@ const mocks = vi.hoisted(() => ({
 
 // Stored-file measurement has its own tests; here it reports "not measured".
 vi.mock("@/lib/recording-media", () => ({
-  measureSegmentRecording: async () => ({
+  measureRecordingFile: async () => ({
     encodedMediaDurationMs: null,
     encoderFamily: null,
   }),
 }));
+
+// Whether a file can be played has its own tests; here every file can.
+vi.mock("@/lib/audio-check", () => ({ isReadableAudio: async () => true }));
 
 vi.mock("@/lib/db", () => {
   const client = {
@@ -138,6 +141,8 @@ vi.mock("@/lib/db", () => {
       ),
     },
     trackSegment: {
+      // Only for segments rebuilt from chunks, of which there are none here.
+      updateMany: vi.fn(async () => ({ count: 0 })),
       count: vi.fn(
         async ({ where: { trackId } }: { where: { trackId: string } }) =>
           Array.from(mocks.segments.values()).filter(
@@ -188,15 +193,30 @@ vi.mock("@/lib/db", () => {
       ),
     },
   };
-  return {
-    db: {
-      ...client,
-      $transaction: async (fn: (tx: typeof client) => unknown) => fn(client),
+  const tx = {
+    ...client,
+    track: { ...client.track, findUniqueOrThrow: client.track.findUnique },
+    trackSegment: {
+      ...client.trackSegment,
+      findUniqueOrThrow: client.trackSegment.findUnique,
     },
+  };
+  return {
+    db: { ...tx, $transaction: async (fn: (client: typeof tx) => unknown) => fn(tx) },
   };
 });
 
 vi.mock("@/lib/s3", () => ({
+  // The recorder's final upload is always stored, and nothing else is.
+  openObject: async (key: string) =>
+    key.endsWith("/recording.webm") ? { size: 4, body: [new Uint8Array(4)] } : null,
+  listSegmentUploads: async () => [],
+  listTrackSegmentChunkParts: async () => [],
+  isStitchedKey: () => false,
+  trackSegmentFullRecordingKey: (_s: string, _t: string, segmentId: string) =>
+    `${segmentId}/full-recording.webm`,
+  trackSegmentSourceRecordingKey: (_s: string, _t: string, segmentId: string) =>
+    `${segmentId}/source.webm`,
   getPresignedPutUrl: mocks.getPresignedPutUrl,
   deleteTrackSegmentChunks: mocks.deleteTrackSegmentChunks,
   trackSegmentSourceRecordingExists: async () => false,

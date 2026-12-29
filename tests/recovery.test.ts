@@ -36,6 +36,11 @@ function putS3(key: string, bytes: Uint8Array, lastModified?: Date) {
   s3Timestamps.set(key, lastModified ?? new Date(0));
 }
 
+// Whether a file can be played has its own tests; here every file can, unless
+// a test says otherwise.
+const isReadableAudio = vi.hoisted(() => vi.fn(async () => true));
+vi.mock("@/lib/audio-check", () => ({ isReadableAudio }));
+
 vi.mock("@/lib/db", () => ({
   db: {
     // withSessionLock runs its callback inside db.$transaction.
@@ -74,6 +79,9 @@ vi.mock("@/lib/db", () => ({
           }
           return out;
         }
+      ),
+      findUniqueOrThrow: vi.fn(async ({ where: { id } }: { where: { id: string } }) =>
+        structuredClone(trackStore.get(id)!),
       ),
       update: vi.fn(
         async ({
@@ -137,6 +145,22 @@ vi.mock("@/lib/db", () => ({
       ),
     },
     trackSegment: {
+      findUniqueOrThrow: vi.fn(async ({ where: { id } }: { where: { id: string } }) =>
+        structuredClone(segmentStore.get(id)!),
+      ),
+      update: vi.fn(
+        async ({
+          where: { id },
+          data,
+        }: {
+          where: { id: string };
+          data: Partial<TrackSegment>;
+        }) => {
+          const updated = { ...segmentStore.get(id)!, ...data };
+          segmentStore.set(id, updated);
+          return structuredClone(updated);
+        },
+      ),
       findMany: vi.fn(
         async ({
           where: { trackId },
@@ -158,9 +182,11 @@ vi.mock("@/lib/db", () => ({
           where: { id },
           data,
         }: {
-          where: { id: string };
+          where: { id: string | { in: string[] } };
           data: Partial<TrackSegment>;
         }) => {
+          // Publishing the recorder's files: nothing here was rebuilt before.
+          if (typeof id !== "string") return { count: 0 };
           const existing = segmentStore.get(id);
           if (!existing) return { count: 0 };
           segmentStore.set(id, { ...existing, ...data });
@@ -172,6 +198,16 @@ vi.mock("@/lib/db", () => ({
 }));
 
 vi.mock("@/lib/s3", () => ({
+  openObject: async (key: string) => {
+    const bytes = s3Objects.get(key);
+    return bytes ? { size: bytes.byteLength, body: [bytes] } : null;
+  },
+  listSegmentUploads: async () => [],
+  isStitchedKey: (key: string) => key.includes("/stitched/"),
+  newStitchedKey: (sessionId: string, trackId: string, segmentId: string) =>
+    `sessions/${sessionId}/tracks/${trackId}/segments/${segmentId}/stitched/new.webm`,
+  trackSegmentFullRecordingKey: (sessionId: string, trackId: string, segmentId: string) =>
+    `sessions/${sessionId}/tracks/${trackId}/segments/${segmentId}/full-recording.webm`,
   trackRecordingKey: (sessionId: string, trackId: string) =>
     `sessions/${sessionId}/tracks/${trackId}/recording.webm`,
   trackPartKey: (sessionId: string, trackId: string, partNumber: number) =>
@@ -291,7 +327,6 @@ import {
   recoverTrack,
 } from "@/lib/recovery";
 import {
-  listTrackChunkParts,
   listTrackSegmentChunkParts,
   putObjectBytes,
 } from "@/lib/s3";
@@ -384,6 +419,7 @@ describe("recoverTrack", () => {
 
   it("flips to complete when recording.webm already exists in S3", async () => {
     seedTrack();
+    seedSegment();
     s3Objects.set(
       "sessions/s1/tracks/t1/recording.webm",
       new Uint8Array([1, 2, 3])
@@ -399,6 +435,7 @@ describe("recoverTrack", () => {
 
   it("stitches contiguous chunks and marks track complete (not partial)", async () => {
     seedTrack();
+    seedSegment();
     s3Objects.set(
       "sessions/s1/tracks/t1/0.webm",
       new Uint8Array([0xaa, 0xaa])
@@ -419,7 +456,9 @@ describe("recoverTrack", () => {
     expect(result.chunkCount).toBe(3);
     expect(result.missingPartNumbers).toEqual([]);
 
-    const written = s3Objects.get("sessions/s1/tracks/t1/recording.webm");
+    const written = s3Objects.get(
+      "sessions/s1/tracks/t1/segments/t1/stitched/new.webm",
+    );
     expect(written).toEqual(
       new Uint8Array([0xaa, 0xaa, 0xbb, 0xbb, 0xcc, 0xcc])
     );
@@ -429,6 +468,7 @@ describe("recoverTrack", () => {
 
   it("reads long recovery chunks with bounded concurrency while preserving order", async () => {
     seedTrack();
+    seedSegment();
     const chunkCount = 20;
     for (let partNumber = 0; partNumber < chunkCount; partNumber += 1) {
       putS3(
@@ -458,12 +498,13 @@ describe("recoverTrack", () => {
     expect(maxActiveReads).toBeGreaterThan(1);
     expect(maxActiveReads).toBeLessThanOrEqual(8);
     expect(
-      s3Objects.get("sessions/s1/tracks/t1/recording.webm"),
+      s3Objects.get("sessions/s1/tracks/t1/segments/t1/stitched/new.webm"),
     ).toEqual(new Uint8Array(Array.from({ length: chunkCount }, (_, i) => i)));
   });
 
   it("flags partial=true when chunks have gaps in the partNumber sequence", async () => {
     seedTrack();
+    seedSegment();
     // Missing partNumber 2 in the middle.
     s3Objects.set(
       "sessions/s1/tracks/t1/0.webm",
@@ -494,7 +535,8 @@ describe("recoverTrack", () => {
 
   it("does not fail a track that was published while it looked for chunks", async () => {
     seedTrack();
-    vi.mocked(listTrackChunkParts).mockImplementationOnce(async () => {
+    seedSegment();
+    vi.mocked(listTrackSegmentChunkParts).mockImplementationOnce(async () => {
       const track = trackStore.get("t1")!;
       trackStore.set("t1", { ...track, status: "complete", audioRevision: 1 });
       return [];
@@ -523,6 +565,7 @@ describe("recoverTrack", () => {
 
   it("marks track failed when nothing exists in S3", async () => {
     seedTrack();
+    seedSegment();
 
     const result = await recoverTrack("t1");
 
@@ -532,8 +575,10 @@ describe("recoverTrack", () => {
     expect(putCalls).toHaveLength(0);
   });
 
-  it("treats only chunk 0 missing as partial (leading gap)", async () => {
+  it("fails a track whose chunks cannot be played, such as without chunk 0, and keeps them", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
     seedTrack();
+    seedSegment();
     s3Objects.set(
       "sessions/s1/tracks/t1/1.webm",
       new Uint8Array([0xbb])
@@ -542,16 +587,24 @@ describe("recoverTrack", () => {
       "sessions/s1/tracks/t1/2.webm",
       new Uint8Array([0xcc])
     );
+    isReadableAudio.mockResolvedValueOnce(false);
 
     const result = await recoverTrack("t1");
 
-    expect(result.outcome).toBe("recovered_partial");
-    expect(result.partial).toBe(true);
-    expect(result.missingPartNumbers).toEqual([0]);
+    expect(result).toMatchObject({
+      outcome: "failed_unreadable",
+      status: "failed",
+      chunkCount: 2,
+    });
+    expect(segmentStore.get("t1")?.status).toBe("recording");
+    expect(s3Objects.has("sessions/s1/tracks/t1/1.webm")).toBe(true);
+    expect(s3Objects.has("sessions/s1/tracks/t1/2.webm")).toBe(true);
+    expect(putCalls).toHaveLength(0);
   });
 
   it("skips chunk-stitch when newest chunk is younger than the gate (active upload race)", async () => {
     seedTrack();
+    seedSegment();
     const now = Date.now();
     // Two chunks, newest one 5 seconds old — still actively uploading.
     putS3(
@@ -577,6 +630,7 @@ describe("recoverTrack", () => {
 
   it("proceeds with chunk-stitch when newest chunk is older than the gate", async () => {
     seedTrack();
+    seedSegment();
     const now = Date.now();
     putS3(
       "sessions/s1/tracks/t1/0.webm",
@@ -597,6 +651,7 @@ describe("recoverTrack", () => {
 
   it("still recovers from recording.webm even when gate is set (cheap check is unconditional)", async () => {
     seedTrack();
+    seedSegment();
     putS3(
       "sessions/s1/tracks/t1/recording.webm",
       new Uint8Array([1, 2, 3]),
@@ -787,7 +842,7 @@ describe("recoverTrack", () => {
     expect(result.outcome).toBe("recovered_from_chunks");
     expect(result.partial).toBe(false);
     expect(
-      s3Objects.get("sessions/s1/tracks/t1/segments/seg-2/recording.webm")
+      s3Objects.get("sessions/s1/tracks/t1/segments/seg-2/stitched/new.webm")
     ).toEqual(new Uint8Array([0xaa, 0xaa, 0xbb, 0xbb]));
     expect(segmentStore.get("seg-2")?.status).toBe("complete");
     expect(trackStore.get("t1")).toMatchObject({
@@ -927,6 +982,7 @@ describe("recoverTrack", () => {
 
   it("marks failed_too_large when chunk bytes exceed the configured cap", async () => {
     seedTrack();
+    seedSegment();
     putS3(
       "sessions/s1/tracks/t1/0.webm",
       new Uint8Array(500),
@@ -1007,10 +1063,9 @@ describe("recoverInterruptedTrackSegments", () => {
     });
   });
 
-  it("has already cleared upload-bound figures if recovery dies right after writing the stitched file", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
+  it("leaves the segment as it was if recovery dies right after writing the stitched file", async () => {
     seedTrack({ status: "recording" });
-    seedSegment({
+    const before = seedSegment({
       id: "t1",
       segmentIndex: 0,
       status: "recording",
@@ -1026,57 +1081,16 @@ describe("recoverInterruptedTrackSegments", () => {
       throw new Error("function timed out");
     });
 
-    await recoverInterruptedTrackSegments("t1", 1).catch(() => undefined);
+    await expect(recoverInterruptedTrackSegments("t1", 1)).rejects.toThrow(
+      "function timed out",
+    );
 
-    // Nothing describing the browser's upload is left to be read against a
-    // file that is no longer that upload.
-    expect(segmentStore.get("t1")).toMatchObject({
-      recoveredFromChunks: true,
-      encodedMediaDurationMs: null,
-      driftPpm: null,
-      driftStdErrPpm: null,
-    });
+    // The stitched file is not the segment's audio, so the segment is not
+    // marked as rebuilt and its figures still hold.
+    expect(segmentStore.get("t1")).toEqual(before);
   });
 
-  it("withdraws the rebuilt-from-chunks marker when the stitched file was never stored", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    seedTrack({ status: "recording" });
-    seedSegment({ id: "t1", segmentIndex: 0, status: "recording" });
-    seedSegment({ id: "seg-2", segmentIndex: 1, status: "complete", durationMs: 5000 });
-    putS3("sessions/s1/tracks/t1/0.webm", new Uint8Array([0xaa, 0xaa]));
-    // Storage rejects the write: no stitched file exists.
-    vi.mocked(putObjectBytes).mockRejectedValueOnce(new Error("storage unavailable"));
-
-    await recoverInterruptedTrackSegments("t1", 1).catch(() => undefined);
-
-    // The browser can still upload and complete this segment itself, and its
-    // file must not then be reported as rebuilt.
-    expect(
-      (segmentStore.get("t1") as { recoveredFromChunks?: boolean }).recoveredFromChunks,
-    ).toBe(false);
-  });
-
-  it("records that a segment is rebuilt from chunks before the stitched file exists", async () => {
-    seedTrack({ status: "recording" });
-    seedSegment({ id: "t1", segmentIndex: 0, status: "recording" });
-    seedSegment({ id: "seg-2", segmentIndex: 1, status: "complete", durationMs: 5000 });
-    putS3("sessions/s1/tracks/t1/0.webm", new Uint8Array([0xaa, 0xaa]));
-    // Anyone who can read the stitched file must already be able to see the
-    // marker, so the marker has to be written first.
-    let markedWhenWritten: unknown;
-    vi.mocked(putObjectBytes).mockImplementationOnce(async (key, bytes) => {
-      markedWhenWritten = (segmentStore.get("t1") as { recoveredFromChunks?: boolean })
-        ?.recoveredFromChunks;
-      s3Objects.set(key, bytes);
-      s3Timestamps.set(key, new Date());
-    });
-
-    await recoverInterruptedTrackSegments("t1", 1);
-
-    expect(markedWhenWritten).toBe(true);
-  });
-
-  it("stitches older interrupted chunks into an immutable segment source", async () => {
+  it("stitches older interrupted chunks into a file of their own", async () => {
     seedTrack({ status: "recording" });
     seedSegment({ id: "t1", segmentIndex: 0, status: "recording" });
     seedSegment({
@@ -1102,7 +1116,7 @@ describe("recoverInterruptedTrackSegments", () => {
     });
     expect(
       s3Objects.get(
-        "sessions/s1/tracks/t1/segments/t1/recording.webm",
+        "sessions/s1/tracks/t1/segments/t1/stitched/new.webm",
       ),
     ).toEqual(new Uint8Array([0xaa, 0xaa, 0xbb, 0xbb]));
     expect(segmentStore.get("t1")).toMatchObject({
@@ -1135,7 +1149,7 @@ describe("recoverInterruptedTrackSegments", () => {
     expect(trackStore.get("t1")?.partial).toBe(true);
     expect(segmentStore.get("t1")?.status).toBe("recording");
     expect(
-      s3Objects.has("sessions/s1/tracks/t1/segments/t1/recording.webm"),
+      s3Objects.has("sessions/s1/tracks/t1/segments/t1/stitched/new.webm"),
     ).toBe(false);
     expect(s3Objects.has("sessions/s1/tracks/t1/0.webm")).toBe(true);
     expect(s3Objects.has("sessions/s1/tracks/t1/1.webm")).toBe(true);

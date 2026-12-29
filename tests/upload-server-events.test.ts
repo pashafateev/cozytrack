@@ -13,18 +13,22 @@ const state = vi.hoisted(() => ({
 }));
 // Stored-file measurement has its own tests; here it reports "not measured".
 vi.mock("@/lib/recording-media", () => ({
-  measureSegmentRecording: async () => ({
+  measureRecordingFile: async () => ({
     encodedMediaDurationMs: null,
     encoderFamily: null,
   }),
 }));
 
+// Whether a file can be played has its own tests; here every file can.
+vi.mock("@/lib/audio-check", () => ({ isReadableAudio: async () => true }));
+
 vi.mock("@/lib/db", () => ({ db: {
   $executeRaw: async () => 0,
   async $transaction(fn: (tx: unknown) => unknown) { return fn(this); },
-  track: { findUnique: async () => ({ ...state.track }), updateMany: async () => ({ count: 1 }) },
+  track: { findUnique: async () => ({ ...state.track }), findUniqueOrThrow: async () => ({ ...state.track }), updateMany: async () => ({ count: 1 }) },
   trackSegment: {
     findUnique: async () => ({ ...state.segment }),
+    findUniqueOrThrow: async () => ({ ...state.segment }),
     findMany: async () => [{ ...state.segment }],
     update: async () => { state.segment.status = "complete"; },
   },
@@ -34,6 +38,18 @@ vi.mock("@/lib/auth", () => ({
   verifyRecordingUploadToken: async () => null,
 }));
 vi.mock("@/lib/s3", () => ({
+  // The recorder's final upload is always stored, and nothing else is.
+  openObject: async (key: string) =>
+    key === "recording.webm" ? { size: 4, body: [new Uint8Array(4)] } : null,
+  listSegmentUploads: async () => [],
+  listTrackSegmentChunkParts: async () => [],
+  isStitchedKey: () => false,
+  trackSegmentFullRecordingKey: (_s: string, _t: string, segmentId: string) =>
+    `${segmentId}/full-recording.webm`,
+  trackSegmentSourceRecordingKey: (_s: string, _t: string, segmentId: string) =>
+    `${segmentId}/source.webm`,
+  trackSegmentRecordingExists: async () => true,
+  trackSegmentSourceRecordingExists: async () => false,
   trackSegmentRecordingKey: () => "recording.webm",
   trackSegmentPartKey: () => "part.webm",
   getPresignedPutUrl: async () => {
