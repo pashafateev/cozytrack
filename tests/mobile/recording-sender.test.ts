@@ -484,7 +484,9 @@ describe("a recording the studio refuses", () => {
     h.sessionApi.completeRecording.mockRejectedValue(refusal(409));
     await h.sender.start();
     await after(3 * HOUR);
-    expect(h.recordings.get(uuid(1))).toMatchObject({ state: "failed", refused: true, finalUploaded: true });
+    expect(h.recordings.get(uuid(1))).toMatchObject({ state: "failed", refused: true });
+    // The studio could not use the uploaded file, so a retry sends it again.
+    expect(h.recordings.get(uuid(1))?.finalUploaded).toBeUndefined();
     expect(h.sessionApi.completeRecording).toHaveBeenCalledTimes(1);
     expect(h.store.remove).not.toHaveBeenCalled();
   });
