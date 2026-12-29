@@ -342,10 +342,12 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     if (rebuilt && !mayReplaceChunks) {
       return NextResponse.json({ error: "forbidden" }, { status: 403 });
     }
-    // The track has yet to change over from what recovery stitched.
+    // The track has yet to change over to this recording, from what recovery
+    // stitched or from a track that was published without it.
     let fullRecordingReceived = rebuilt && existingSegment.audioOrigin === "recorder";
-    // Whether the segment's own audio is safely stored, chunks aside.
-    let hasRecording = true;
+    // Whether the segment has audio, and whether that was found to be playable.
+    let hasAudio = true;
+    let audioIsChecked = existingSegment.audioOrigin === "recorder";
 
     if (
       existingSegment.audioOrigin === "recorder" ||
@@ -358,7 +360,7 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         (field) => (existingSegment as Record<string, unknown>)[field] == null,
       );
       const audio = await locateSegmentAudio(files, existingSegment);
-      hasRecording = typeof audio !== "string";
+      hasAudio = typeof audio !== "string";
       const measured =
         untouched && typeof audio !== "string" ? await measure(audio.key) : {};
       await fillFigures(segmentId, durationMs, captureStats, measured);
@@ -381,7 +383,7 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         );
       }
       if (uploaded === "none") {
-        hasRecording = false;
+        hasAudio = false;
         await concludeWithoutAudio(sessionId, trackId, segmentId, {
           durationMs: durationMs ?? null,
           ...(captureStats ?? {}),
@@ -410,10 +412,13 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
             { status: 409 },
           );
         }
+        audioIsChecked = true;
         if (adopted.outcome === "adopted") {
-          fullRecordingReceived = adopted.replacedChunks;
+          fullRecordingReceived = adopted.late;
         } else {
-          // Another request, or recovery, adopted an upload first.
+          // Another request, or recovery, adopted an upload first. It may have
+          // died before it published that.
+          fullRecordingReceived = rebuilt;
           await fillFigures(segmentId, durationMs, captureStats, measured);
         }
       }
@@ -431,7 +436,7 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     const latestSegment = segments[segments.length - 1];
     const latestSegmentComplete = latestSegment.status === "complete";
     let recoveredPartial = false;
-    let recoveredStoppedTake = false;
+    let recoveredSibling = false;
 
     if (
       latestSegmentComplete &&
@@ -448,15 +453,13 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
           existingSegment.segmentIndex,
         );
         recoveredPartial = recovered.partial;
-        recoveredStoppedTake = true;
+        recoveredSibling = recovered.recoveredSegmentIds.length > 0;
       }
     }
 
-    // A completed logical track is normally idempotent, but the latest
-    // segment of a stopped take must still retry interrupted sibling recovery.
-    // A previous attempt can fail after the replacement segment completed but
-    // before invalidating/rematerializing the stale logical artifact.
-    if (alreadyComplete && !recoveredStoppedTake && !fullRecordingReceived) {
+    // A completed logical track is idempotent, unless an interrupted sibling
+    // was only recovered just now and is still missing from it.
+    if (alreadyComplete && !recoveredSibling && !fullRecordingReceived) {
       diagnostics.outcome = "already_exists";
       // A late completion may just have given a segment its duration. The
       // track's total is otherwise only recomputed by materialization, which
@@ -485,6 +488,8 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         skipMissingSegments: true,
       });
       diagnostics.materialized(materialized.status);
+      // Every segment of a published track was checked.
+      audioIsChecked ||= hasAudio && materialized.status === "complete";
       if (fullRecordingReceived && materialized.status !== "complete") {
         throw new Error(`Late full recording not applied: ${materialized.status}`);
       }
@@ -494,6 +499,8 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         ? await materializeTrack(trackId, { partial: true })
         : await materializeTrack(trackId);
       diagnostics.materialized(materialized.status);
+      // Every segment of a published track was checked.
+      audioIsChecked ||= hasAudio && materialized.status === "complete";
       if (fullRecordingReceived && materialized.status !== "complete") {
         throw new Error(`Late full recording not applied: ${materialized.status}`);
       }
@@ -514,7 +521,7 @@ async function complete(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     // Chunk files are temporary crash-safety uploads. With the segment's own
     // recording stored and checked they can be discarded; without it they may
     // be all there is.
-    if (hasRecording) {
+    if (audioIsChecked) {
       await deleteTrackSegmentChunks(sessionId, trackId, segmentId);
     }
 

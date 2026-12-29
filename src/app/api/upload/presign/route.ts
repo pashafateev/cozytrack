@@ -12,6 +12,7 @@ import {
   trackSegmentPrefix,
   trackSegmentRecordingKey,
   getPresignedPutUrl,
+  listTrackSegmentChunkParts,
 } from "@/lib/s3";
 import {
   issueRecordingUploadToken,
@@ -326,7 +327,7 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
     let recordingToken: string | undefined;
     let logicalTrackId = trackId;
     let segmentId = cleanNonEmptyString(body?.segmentId) ?? trackId;
-    let replacesRebuiltFile = false;
+    let isLateForPublishedTrack = false;
     if (isRecordingStart) {
       // Starting a recording still requires normal host/guest auth. The
       // returned recording token is scoped to this session+track so later
@@ -520,15 +521,20 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       if (existingSegment.trackId !== trackId) {
         return NextResponse.json({ error: "forbidden" }, { status: 403 });
       }
-      // The stored file was rebuilt from chunk parts and may stop short, so
-      // the recorder's own full recording is still wanted. It goes to its own
-      // create-only key; /complete then switches the track over to it. Once
-      // that has happened the marker is gone and this no longer applies.
-      replacesRebuiltFile =
+      // The recorder's own full recording is still wanted for a finished
+      // track if this segment was rebuilt from chunk parts, which may stop
+      // short, or was left out because its parts could not be played. It goes
+      // to its own create-only key; /complete then switches the track over to
+      // it, after which this no longer applies.
+      isLateForPublishedTrack =
         partNumber === 9999 &&
-        existingSegment.recoveredFromChunks &&
         existingSegment.status !== "failed" &&
-        !existingTrack.s3PurgedAt;
+        !existingTrack.s3PurgedAt &&
+        (existingSegment.recoveredFromChunks ||
+          (existingTrack.status === "complete" &&
+            UPLOADABLE_STATUSES.has(existingSegment.status) &&
+            (await listTrackSegmentChunkParts(sessionId, trackId, segmentId))
+              .length > 0));
       // Recovery fails a track when it finds no audio in storage, but the
       // recorder may still hold all of it: one that uploads only after the
       // stop, or was offline throughout, has sent nothing yet. Its segment is
@@ -540,7 +546,7 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         !existingTrack.s3PurgedAt;
       // Neither exception is open to every guest in the session.
       if (
-        (replacesRebuiltFile || isLateFullRecording) &&
+        (isLateForPublishedTrack || isLateFullRecording) &&
         !(await mayReplaceRebuiltFile(
           principal,
           requestRecordingToken,
@@ -552,7 +558,7 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
         return NextResponse.json({ error: "forbidden" }, { status: 403 });
       }
       if (
-        !replacesRebuiltFile &&
+        !isLateForPublishedTrack &&
         (!(UPLOADABLE_STATUSES.has(existingTrack.status) || isLateFullRecording) ||
           !UPLOADABLE_STATUSES.has(existingSegment.status))
       ) {
@@ -566,7 +572,7 @@ async function presign(req: NextRequest, diagnostics: UploadRouteDiagnostics) {
       }
     }
 
-    const key = replacesRebuiltFile
+    const key = isLateForPublishedTrack
       ? trackSegmentFullRecordingKey(sessionId, logicalTrackId, segmentId)
       : partNumber === 9999
         ? trackSegmentRecordingKey(sessionId, logicalTrackId, segmentId)

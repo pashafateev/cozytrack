@@ -150,18 +150,27 @@ function segmentFilesPrefix(
   return `${trackPrefix(sessionId, trackId)}segments/${segmentId}/`;
 }
 
-/** A new place for a segment rebuilt from its chunk parts. Never reused. */
+/**
+ * A new place for a segment rebuilt from its chunk parts. Never reused.
+ * `again`: an earlier version may have left a stitched file at the recorder's
+ * upload key, which the new key has to tell (see `leavesUploadKeyToRecorder`).
+ */
 export function newStitchedKey(
   sessionId: string,
   trackId: string,
-  segmentId: string
+  segmentId: string,
+  again = false
 ): string {
-  return `${segmentFilesPrefix(sessionId, trackId, segmentId)}stitched/${crypto.randomUUID()}.webm`;
+  const folder = again ? "stitched-again" : "stitched";
+  return `${segmentFilesPrefix(sessionId, trackId, segmentId)}${folder}/${crypto.randomUUID()}.webm`;
 }
 
-/** Whether a key was made by `newStitchedKey`. */
-export function isStitchedKey(key: string): boolean {
-  return key.includes("/stitched/");
+/**
+ * Whether a rebuilt segment with this audio can only have the recorder's own
+ * file at the upload key, because the stitched one never went there.
+ */
+export function leavesUploadKeyToRecorder(audioKey: string): boolean {
+  return audioKey.includes("/stitched/");
 }
 
 /**

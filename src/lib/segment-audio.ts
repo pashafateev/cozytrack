@@ -8,7 +8,7 @@ import { raiseAudioRevision } from "@/lib/audio-revision";
 import { SOURCE_BOUND_FIGURES_CLEARED } from "@/lib/capture-stats";
 import { db } from "@/lib/db";
 import {
-  isStitchedKey,
+  leavesUploadKeyToRecorder,
   listSegmentUploads,
   listTrackSegmentChunkParts,
   openObject,
@@ -97,7 +97,7 @@ export async function findRecorderAudio(
   // Before stitched files had keys of their own, recovery put them there.
   const oldKeysAreRecorders =
     !segment.recoveredFromChunks ||
-    (segment.audioKey !== null && isStitchedKey(segment.audioKey));
+    (segment.audioKey !== null && leavesUploadKeyToRecorder(segment.audioKey));
   const candidates = [
     ...(await listSegmentUploads(sessionId, trackId, segment.id)),
     fullKey,
@@ -191,8 +191,9 @@ export async function resolveSegmentAudio(
 }
 
 export type AdoptResult =
-  // `replacedChunks`: the published audio may still be the stitched version.
-  | { outcome: "adopted"; replacedChunks: boolean }
+  // `late`: the track may have been published with the stitched version, or
+  // without this segment.
+  | { outcome: "adopted"; late: boolean }
   // The segment already has audio that this file may not replace.
   | { outcome: "kept" }
   // The segment has failed, or the session's files were purged.
@@ -249,14 +250,19 @@ export async function adoptSegmentAudio(input: {
         ),
       };
     }
+    // An upload link for a finished track leads to this key.
+    const late =
+      origin === "recorder" &&
+      (rebuilt ||
+        input.key === trackSegmentFullRecordingKey(sessionId, trackId, segmentId));
     await tx.trackSegment.update({
       where: { id: segmentId },
       data: {
         ...figures,
-        // The marker is cleared by the build that publishes the recorder's file.
-        ...(origin === "chunks"
-          ? { recoveredFromChunks: true, ...SOURCE_BOUND_FIGURES_CLEARED }
-          : {}),
+        ...(origin === "chunks" ? SOURCE_BOUND_FIGURES_CLEARED : {}),
+        // The build that publishes the recorder's file clears the marker, and
+        // notes that the track changed.
+        ...(origin === "chunks" || late ? { recoveredFromChunks: true } : {}),
         audioKey: input.key,
         audioOrigin: origin,
         status: "complete",
@@ -273,6 +279,6 @@ export async function adoptSegmentAudio(input: {
       });
     }
     await raiseAudioRevision(tx, trackId);
-    return { outcome: "adopted", replacedChunks: rebuilt && origin === "recorder" };
+    return { outcome: "adopted", late };
   });
 }

@@ -48,7 +48,7 @@ vi.mock("@/lib/s3", () => ({
   listSegmentUploads: async () => { if (state.storageError) throw state.storageError; return []; },
   openObject: async (key: string) =>
     key === "private-source-key" && state.sourceExists ? { size: 3, body: [new Uint8Array(3)] } : null,
-  isStitchedKey: () => false,
+  leavesUploadKeyToRecorder: () => false,
   newStitchedKey: () => "private-stitched-key",
   trackSegmentRecordingKey: () => "private-upload-key",
   trackSegmentFullRecordingKey: () => "private-full-key",

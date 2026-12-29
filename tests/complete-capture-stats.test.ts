@@ -73,7 +73,7 @@ vi.mock("@/lib/s3", () => ({
     mocks.storedKeys.includes(key) ? { size: 4, body: [new Uint8Array(4)] } : null,
   listSegmentUploads: async () => [],
   listTrackSegmentChunkParts: async () => [],
-  isStitchedKey: (key: string) => key === "stitched.webm",
+  leavesUploadKeyToRecorder: (key: string) => key === "stitched.webm",
   trackSegmentRecordingKey: () => "recording.webm",
   trackSegmentSourceRecordingKey: () => "source.webm",
   trackSegmentFullRecordingKey: () => "full-recording.webm",

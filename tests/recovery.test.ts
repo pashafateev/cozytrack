@@ -203,7 +203,7 @@ vi.mock("@/lib/s3", () => ({
     return bytes ? { size: bytes.byteLength, body: [bytes] } : null;
   },
   listSegmentUploads: async () => [],
-  isStitchedKey: (key: string) => key.includes("/stitched/"),
+  leavesUploadKeyToRecorder: (key: string) => key.includes("/stitched/"),
   newStitchedKey: (sessionId: string, trackId: string, segmentId: string) =>
     `sessions/${sessionId}/tracks/${trackId}/segments/${segmentId}/stitched/new.webm`,
   trackSegmentFullRecordingKey: (sessionId: string, trackId: string, segmentId: string) =>

@@ -18,6 +18,7 @@ import {
   adoptSegmentAudio,
   findRecorderAudio,
   SEGMENT_AUDIO_SELECT,
+  type SegmentAudioRow,
 } from "@/lib/segment-audio";
 import { materializeTrack } from "@/lib/track-materialization";
 
@@ -173,12 +174,13 @@ type StitchResult = Stitched | { outcome: "too_large" | "unreadable"; bytes: num
 async function stitchSegment(input: {
   sessionId: string;
   trackId: string;
-  segmentId: string;
+  segment: SegmentAudioRow;
   parts: ChunkPart[];
   maxStitchBytes?: number;
   reopenTrack?: boolean;
 }): Promise<StitchResult> {
-  const { sessionId, trackId, segmentId } = input;
+  const { sessionId, trackId, segment } = input;
+  const segmentId = segment.id;
   const merged = await mergeChunkParts(input.parts, input.maxStitchBytes);
   if (!merged.ok) {
     console.warn(
@@ -197,7 +199,12 @@ async function stitchSegment(input: {
     );
     return { outcome: "unreadable", bytes };
   }
-  const key = newStitchedKey(sessionId, trackId, segmentId);
+  const key = newStitchedKey(
+    sessionId,
+    trackId,
+    segmentId,
+    segment.recoveredFromChunks,
+  );
   await putObjectBytes(key, merged.bytes);
   const { outcome } = await adoptSegmentAudio({
     sessionId,
@@ -312,6 +319,8 @@ export async function recoverInterruptedTrackSegments(
           segmentId: segment.id,
           key: uploaded.key,
           origin: "recorder",
+          // Only its recorder could upload once the segment was marked.
+          mayReplaceChunks: true,
           reopenTrack: true,
         });
         if (outcome === "adopted") recoveredSegmentIds.push(segment.id);
@@ -333,7 +342,7 @@ export async function recoverInterruptedTrackSegments(
       const stitched = await stitchSegment({
         sessionId: track.sessionId,
         trackId,
-        segmentId: segment.id,
+        segment,
         parts,
         maxStitchBytes: options.maxStitchBytes,
         reopenTrack: true,
@@ -576,6 +585,8 @@ async function recoverTrackInternal(
       segmentId: segment.id,
       key: uploaded.key,
       origin: "recorder",
+      // Only its recorder could upload once the segment was marked.
+      mayReplaceChunks: true,
     });
     return true;
   };
@@ -630,7 +641,7 @@ async function recoverTrackInternal(
   let unreadableChunks = 0;
   /** Null if the chunks are no use, so that older audio is all there is. */
   const recoverFromChunks = async (
-    segmentId: string,
+    segment: SegmentAudioRow,
     parts: ChunkPart[],
     newerSegmentLost: boolean,
   ): Promise<RecoveryResult | null> => {
@@ -638,7 +649,7 @@ async function recoverTrackInternal(
     const stitched = await stitchSegment({
       sessionId,
       trackId,
-      segmentId,
+      segment,
       parts,
       maxStitchBytes: options.maxStitchBytes,
     });
@@ -654,7 +665,7 @@ async function recoverTrackInternal(
 
   // The tab died after uploading chunks but before the final blob: those
   // chunks are the newest attempt's audio.
-  const fromNewest = await recoverFromChunks(newest.id, newestParts, false);
+  const fromNewest = await recoverFromChunks(newest, newestParts, false);
   if (fromNewest) return fromNewest;
 
   // The newest attempt left nothing usable. Anything older is flagged partial
@@ -666,7 +677,7 @@ async function recoverTrackInternal(
   if (first) {
     setDiagnosticScope(sessionId, first.id);
     const fromFirst = await recoverFromChunks(
-      first.id,
+      first,
       await listTrackSegmentChunkParts(sessionId, trackId, first.id),
       true,
     );

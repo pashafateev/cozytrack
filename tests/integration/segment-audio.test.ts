@@ -561,6 +561,149 @@ describe("tracks recorded before their segments' audio was recorded", () => {
   });
 });
 
+describe("a recorder that comes back after its attempt was left out", () => {
+  async function sendAgain(sessionId: string, trackId: string, segmentId: string, bytes: Uint8Array) {
+    const link = await m.presignUpload(
+      post("/api/upload/presign", { sessionId, trackId, segmentId, partNumber: 9999 }, await asHost()),
+    );
+    expect(link.status).toBe(200);
+    await m.s3.putObjectBytes(((await link.json()) as { key: string }).key, bytes);
+    return complete({ sessionId, trackId, segmentId, durationMs: 3000 });
+  }
+
+  it("can still deliver the newest attempt, whose chunks could not be played", async () => {
+    const { sessionId, trackId, ids } = await seedTrack([
+      { bytes: low },
+      { chunks: { 1: halves(high)[1]! } },
+    ]);
+    await complete({ sessionId, trackId, durationMs: 2000 });
+    expect(await m.recovery.recoverTrack(trackId)).toMatchObject({ status: "complete", partial: true });
+    await m.db.session.update({
+      where: { id: sessionId }, data: { status: "ready", finalizedAt: new Date() },
+    });
+
+    expect((await sendAgain(sessionId, trackId, ids[1]!, high)).status).toBe(200);
+
+    expect(await trackRow(trackId)).toMatchObject({ status: "complete", durationMs: 5000, partial: false });
+    // Ingest has to fetch the track again.
+    expect(await m.db.track.findUniqueOrThrow({ where: { id: trackId } })).toMatchObject({
+      replacedAfterFinalizeAt: expect.any(Date),
+    });
+  });
+
+  it("can still deliver an older attempt while the newest one stays lost", async () => {
+    const { sessionId, trackId, ids } = await seedTrack([
+      { bytes: low },
+      { chunks: { 1: halves(high)[1]! } },
+      { chunks: { 1: halves(high)[1]! } },
+    ]);
+    await complete({ sessionId, trackId, durationMs: 2000 });
+    expect(await m.recovery.recoverTrack(trackId)).toMatchObject({ status: "complete", partial: true });
+
+    expect((await sendAgain(sessionId, trackId, ids[1]!, high)).status).toBe(200);
+
+    const track = await trackRow(trackId);
+    expect(track).toMatchObject({ status: "complete", durationMs: 5000, partial: true });
+    expect(track.publishedRevision).toBe(track.audioRevision);
+  });
+
+  it("cannot be replaced by another guest", async () => {
+    const { sessionId, trackId, ids } = await seedTrack(
+      [{ bytes: low }, { chunks: { 1: halves(high)[1]! } }],
+      { participantId: "guest_owner" },
+    );
+    await complete({ sessionId, trackId, durationMs: 2000 });
+    await m.recovery.recoverTrack(trackId);
+    const cookie = await m.auth.issueGuestSessionCookie(sessionId, "Other", "guest_other");
+
+    const link = await m.presignUpload(
+      post(
+        "/api/upload/presign",
+        { sessionId, trackId, segmentId: ids[1], partNumber: 9999 },
+        { cookie: `${cookie.cookieName}=${cookie.value}` },
+      ),
+    );
+
+    expect(link.status).toBe(403);
+  });
+});
+
+describe("what the previous version left behind when it died", () => {
+  // It marked a segment as rebuilt before it stored the stitched file.
+  const MARKED = { recoveredFromChunks: true };
+
+  it("does not take its stitched file for the recorder's after stitching again", async () => {
+    const { sessionId, trackId } = await seedTrack([
+      { bytes: low, chunks: halves(low), data: MARKED },
+    ]);
+    expect(await m.recovery.recoverTrack(trackId)).toMatchObject({ status: "complete" });
+
+    expect((await complete({ sessionId, trackId, durationMs: 3000 })).status).toBe(409);
+
+    expect(await segmentRow(trackId)).toMatchObject({ audioOrigin: "chunks" });
+    expect(await m.s3.listTrackChunkParts(sessionId, trackId)).toHaveLength(2);
+  });
+
+  it("recovers from a full recording that nobody confirmed", async () => {
+    const { sessionId, trackId } = await seedTrack([{ chunks: halves(low), data: MARKED }]);
+    await m.s3.putObjectBytes(
+      m.s3.trackSegmentFullRecordingKey(sessionId, trackId, trackId),
+      high,
+    );
+
+    expect(await m.recovery.recoverTrack(trackId)).toMatchObject({
+      outcome: "recovered_from_recording", status: "complete",
+    });
+
+    await expect(published(trackId)).resolves.toEqual(high);
+    expect(await segmentRow(trackId)).toMatchObject({ recoveredFromChunks: false });
+  });
+
+  it("keeps the chunks of a completed segment whose file cannot be played", async () => {
+    const { sessionId, trackId } = await seedTrack(
+      [{ bytes: damaged, chunks: halves(low), data: { status: "complete", durationMs: 1000 } }],
+      { status: "failed" },
+    );
+
+    await complete({ sessionId, trackId, durationMs: 1000 });
+
+    expect(await m.s3.listTrackChunkParts(sessionId, trackId)).toHaveLength(2);
+  });
+});
+
+describe("repeated requests", () => {
+  it("publishes the full recording if the request that adopted it died before that", async () => {
+    const { sessionId, trackId } = await seedTrack([{ chunks: halves(low) }]);
+    await m.recovery.recoverTrack(trackId);
+    const key = await upload(sessionId, trackId, trackId, high);
+    const { adoptSegmentAudio } = await import("@/lib/segment-audio");
+    before(readsWholeFile(key), async () => {
+      await adoptSegmentAudio({
+        sessionId, trackId, segmentId: trackId, key, origin: "recorder", mayReplaceChunks: true,
+      });
+    });
+
+    expect((await complete({ sessionId, trackId, durationMs: 3000 })).status).toBe(200);
+
+    await expect(published(trackId)).resolves.toEqual(high);
+  });
+
+  it("does not build a finished track of a stopped take again", async () => {
+    const { sessionId, trackId, ids } = await seedTrack([{ bytes: low }, { bytes: high }]);
+    const take = await m.db.recordingTake.create({
+      data: { sessionId, startedAt: new Date(), stoppedAt: new Date(), status: "stopped" },
+    });
+    await m.db.track.update({ where: { id: trackId }, data: { takeId: take.id } });
+    const body = { sessionId, trackId, segmentId: ids[1], durationMs: 3000 };
+    expect((await complete(body)).status).toBe(200);
+    const { s3Key } = await trackRow(trackId);
+
+    expect((await complete(body)).status).toBe(200);
+
+    expect((await trackRow(trackId)).s3Key).toBe(s3Key);
+  });
+});
+
 it("keeps where a segment's audio is out of what browsers and ingest receive", async () => {
   const { sessionId, trackId } = await seedTrack([{ bytes: high }]);
   const responses = [
