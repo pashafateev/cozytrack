@@ -59,7 +59,10 @@ vi.mock("@/lib/s3", () => ({
   trackRecordingExists: vi.fn(async () => false),
   trackSegmentRecordingExists: vi.fn(async () => false),
   trackSegmentSourceRecordingExists: vi.fn(async () => false),
-  listTrackChunkParts: vi.fn(async () => []),
+  // Nothing has been uploaded yet, wherever recovery looks.
+  listSegmentUploads: vi.fn(async () => []),
+  openObject: vi.fn(async () => null),
+  trackSegmentFullRecordingKey: () => "segments/full-recording.webm",
   listTrackSegmentChunkParts: vi.fn(async () => []),
   getObjectBytes: vi.fn(),
   putObjectBytes: vi.fn(),

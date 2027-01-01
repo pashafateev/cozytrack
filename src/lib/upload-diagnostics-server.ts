@@ -3,7 +3,7 @@ import { isUploadDiagnosticId, sanitizeUploadDiagnosticEvent, type UploadDiagnos
 
 type ServerDetails = {
   materializationStatus?: "complete" | "pending" | "failed" | "superseded";
-  recoveryOutcome?: "already_complete" | "recovered_from_recording" | "recovered_from_chunks" | "recovered_partial" | "skipped_active" | "failed_no_chunks" | "failed_too_large" | "failed_materialization";
+  recoveryOutcome?: "already_complete" | "recovered_from_recording" | "recovered_from_chunks" | "recovered_partial" | "skipped_active" | "failed_no_chunks" | "failed_too_large" | "failed_unreadable" | "failed_materialization";
   partial?: boolean;
 };
 
@@ -16,7 +16,7 @@ export function logUploadDiagnosticEvent(value: unknown, source: "browser" | "se
     if (source === "server") {
       const raw = value as Record<string, unknown>;
       if (["complete", "pending", "failed", "superseded"].includes(raw.materializationStatus as string)) details.materializationStatus = raw.materializationStatus as ServerDetails["materializationStatus"];
-      if (["already_complete", "recovered_from_recording", "recovered_from_chunks", "recovered_partial", "skipped_active", "failed_no_chunks", "failed_too_large", "failed_materialization"].includes(raw.recoveryOutcome as string)) details.recoveryOutcome = raw.recoveryOutcome as ServerDetails["recoveryOutcome"];
+      if (["already_complete", "recovered_from_recording", "recovered_from_chunks", "recovered_partial", "skipped_active", "failed_no_chunks", "failed_too_large", "failed_unreadable", "failed_materialization"].includes(raw.recoveryOutcome as string)) details.recoveryOutcome = raw.recoveryOutcome as ServerDetails["recoveryOutcome"];
       if (typeof raw.partial === "boolean") details.partial = raw.partial;
     }
     console.info("[UPLOAD]", JSON.stringify({ ...event, ...details, source, receivedAt: Date.now() }));

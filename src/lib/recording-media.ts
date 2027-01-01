@@ -2,12 +2,7 @@
 // encoded media actually is and which encoder wrote it. Read-only — the stored
 // file is never modified.
 
-import {
-  getObjectRange,
-  trackSegmentRecordingKey,
-  trackSegmentSourceRecordingExists,
-  trackSegmentSourceRecordingKey,
-} from "@/lib/s3";
+import { getObjectRange } from "@/lib/s3";
 import {
   WebmTimelineReader,
   measureWebmTimelineFromEnds,
@@ -35,11 +30,6 @@ export type MeasureStoredWebmDeps = {
 export type MeasuredRecording = {
   encodedMediaDurationMs: number | null;
   encoderFamily: string | null;
-  /**
-   * Which stored object was measured: the segment's preserved raw source, or
-   * the logical key it first uploads to. Null when nothing was measured.
-   */
-  measuredFrom: "source" | "logical" | null;
 };
 
 // The header and first packets sit well inside 64 kB. A cluster cannot span
@@ -149,80 +139,14 @@ export function encoderFamily(
 // duration column.
 const MAX_MEDIA_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
 
-const NOT_MEASURED: MeasuredRecording = {
-  encodedMediaDurationMs: null,
-  encoderFamily: null,
-  measuredFrom: null,
-};
-
-/**
- * Measures one segment's stored recording.
- *
- * The default segment uploads to the logical track key. Before issue #232,
- * materialization overwrote it with the merged track after preserving the raw
- * upload at a separate source key; recovery still stitches to that key. A
- * concurrent recovery can do that while this runs,
- * so the measurement is taken from the source key when it exists, each file's
- * reads are pinned to one object version, and a measurement taken from the
- * logical key is discarded and retaken from the source if the source has
- * appeared in the meantime.
- *
- * A missing, empty or concurrently replaced file yields nulls; other failures
- * throw and the caller decides (completion treats them as "not measured").
- */
-export async function measureSegmentRecording(
-  sessionId: string,
-  trackId: string,
-  segmentId: string,
-  recorderUserAgent: string | null,
-  deps: MeasureStoredWebmDeps = {},
-): Promise<MeasuredRecording> {
-  const sourceKey = trackSegmentSourceRecordingKey(sessionId, trackId, segmentId);
-  const logicalKey = trackSegmentRecordingKey(sessionId, trackId, segmentId);
-  const sourceExists = () =>
-    trackSegmentSourceRecordingExists(sessionId, trackId, segmentId);
-
-  let timeline: WebmTimeline | null;
-  let measuredFrom: "source" | "logical" = "source";
-  try {
-    if (await sourceExists()) {
-      timeline = await measureStoredWebm(sourceKey, deps);
-    } else {
-      timeline = await measureStoredWebm(logicalKey, deps);
-      measuredFrom = "logical";
-      if (await sourceExists()) {
-        timeline = await measureStoredWebm(sourceKey, deps);
-        measuredFrom = "source";
-      }
-    }
-  } catch (error) {
-    const status = (error as { $metadata?: { httpStatusCode?: number } })
-      ?.$metadata?.httpStatusCode;
-    // 404: no artifact (a slot concluded without recording). 416: an empty
-    // one. 412: the file was replaced between reads.
-    if (status === 404 || status === 416 || status === 412) return NOT_MEASURED;
-    throw error;
-  }
-  if (!timeline) return NOT_MEASURED;
-  return { ...describeTimeline(timeline, recorderUserAgent), measuredFrom };
-}
-
-/** Measures one stored recording file at a known, immutable key. */
+/** Measures one stored recording file. Throws if it cannot be read. */
 export async function measureRecordingFile(
   key: string,
   recorderUserAgent: string | null,
   deps: MeasureStoredWebmDeps = {},
-): Promise<Omit<MeasuredRecording, "measuredFrom">> {
+): Promise<MeasuredRecording> {
   const timeline = await measureStoredWebm(key, deps);
-  return timeline
-    ? describeTimeline(timeline, recorderUserAgent)
-    : { encodedMediaDurationMs: null, encoderFamily: null };
-}
-
-function describeTimeline(
-  timeline: WebmTimeline,
-  recorderUserAgent: string | null,
-): Omit<MeasuredRecording, "measuredFrom"> {
+  if (!timeline) return { encodedMediaDurationMs: null, encoderFamily: null };
   const durationMs = timeline.mediaEndMs! - (timeline.firstPacketPtsMs ?? 0);
   return {
     encodedMediaDurationMs:

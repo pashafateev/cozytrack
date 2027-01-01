@@ -436,6 +436,10 @@ export class RecordingSender {
   ): Promise<Error> {
     const kind = classify(error);
     const told = explain(error, stage);
+    if (recording && stage === "confirm" && (error as { status?: unknown } | null)?.status === 409) {
+      // The studio has no usable copy, whatever the upload said. Send the file again next time.
+      recording = { ...recording, finalUploaded: undefined };
+    }
     if (recording) {
       try {
         await this.deps.store.update({

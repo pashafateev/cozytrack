@@ -49,11 +49,14 @@ const mocks = vi.hoisted(() => ({
 
 // Stored-file measurement has its own tests; here it reports "not measured".
 vi.mock("@/lib/recording-media", () => ({
-  measureSegmentRecording: async () => ({
+  measureRecordingFile: async () => ({
     encodedMediaDurationMs: null,
     encoderFamily: null,
   }),
 }));
+
+// Whether a file can be played has its own tests; here every file can.
+vi.mock("@/lib/audio-check", () => ({ isReadableAudio: async () => true }));
 
 vi.mock("@/lib/db", () => {
   const client = {
@@ -225,15 +228,32 @@ vi.mock("@/lib/db", () => {
       ),
     },
   };
-  return {
-    db: {
-      ...client,
-      $transaction: async (fn: (tx: typeof client) => unknown) => fn(client),
+  const tx = {
+    ...client,
+    track: { ...client.track, findUniqueOrThrow: client.track.findUnique },
+    trackSegment: {
+      ...client.trackSegment,
+      findUniqueOrThrow: client.trackSegment.findUnique,
     },
+  };
+  return {
+    db: { ...tx, $transaction: async (fn: (client: typeof tx) => unknown) => fn(tx) },
   };
 });
 
 vi.mock("@/lib/s3", () => ({
+  // The recorder's final upload is always stored, and nothing else is.
+  openObject: async (key: string) =>
+    key.endsWith("/recording.webm") ? { size: 4, body: [new Uint8Array(4)] } : null,
+  listSegmentUploads: async () => [],
+  listTrackSegmentChunkParts: async () => [],
+  leavesUploadKeyToRecorder: () => false,
+  trackSegmentRecordingExists: async () => true,
+  trackSegmentSourceRecordingExists: async () => false,
+  trackSegmentFullRecordingKey: (_s: string, _t: string, segmentId: string) =>
+    `${segmentId}/full-recording.webm`,
+  trackSegmentSourceRecordingKey: (_s: string, _t: string, segmentId: string) =>
+    `${segmentId}/source.webm`,
   getPresignedPutUrl: mocks.getPresignedPutUrl,
   deleteTrackChunks: mocks.deleteTrackChunks,
   deleteTrackSegmentChunks: mocks.deleteTrackSegmentChunks,

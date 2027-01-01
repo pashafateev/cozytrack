@@ -13,11 +13,15 @@ const state = vi.hoisted(() => ({
   materializationStatus: "failed",
   materializationError: null as Error | null,
 }));
+// Whether a file can be played has its own tests; here every file can.
+vi.mock("@/lib/audio-check", () => ({ isReadableAudio: async () => true }));
+
 vi.mock("@/lib/db", () => ({ db: {
   $executeRaw: async () => 0,
   async $transaction(fn: (tx: unknown) => unknown) { return fn(this); },
   track: {
     findUnique: async () => ({ ...state.track }),
+    findUniqueOrThrow: async () => ({ ...state.track }),
     findMany: async () => [{ ...state.track, segments: state.segments }],
     update: async ({ data }: { data: object }) => Object.assign(state.track, data),
     updateMany: async ({ where, data }: { where: { status?: string | { not: string } }; data: object }) => {
@@ -28,6 +32,10 @@ vi.mock("@/lib/db", () => ({ db: {
   },
   trackSegment: {
     findMany: async () => state.segments,
+    findUniqueOrThrow: async ({ where }: { where: { id: string } }) =>
+      ({ ...state.segments.find((value) => value.id === where.id) }),
+    update: async ({ where, data }: { where: { id: string }; data: object }) =>
+      Object.assign(state.segments.find((value) => value.id === where.id)!, data),
     updateMany: async ({ where, data }: { where: { id: string }; data: object }) => {
       const segment = state.segments.find((value) => value.id === where.id);
       if (!segment) return { count: 0 };
@@ -37,9 +45,14 @@ vi.mock("@/lib/db", () => ({ db: {
   },
 } }));
 vi.mock("@/lib/s3", () => ({
-  trackRecordingExists: async () => { if (state.storageError) throw state.storageError; return false; },
+  listSegmentUploads: async () => { if (state.storageError) throw state.storageError; return []; },
+  openObject: async (key: string) =>
+    key === "private-source-key" && state.sourceExists ? { size: 3, body: [new Uint8Array(3)] } : null,
+  leavesUploadKeyToRecorder: () => false,
+  newStitchedKey: () => "private-stitched-key",
+  trackSegmentRecordingKey: () => "private-upload-key",
+  trackSegmentFullRecordingKey: () => "private-full-key",
   trackSegmentRecordingExists: async () => false,
-  listTrackChunkParts: async () => [],
   listTrackSegmentChunkParts: async () => state.parts,
   trackSegmentSourceRecordingKey: () => "private-source-key",
   trackSegmentSourceRecordingExists: async () => state.sourceExists,
@@ -93,6 +106,7 @@ describe("server recovery diagnostics", () => {
   it("logs failures without copying exception details and rethrows the same failure", async () => {
     const error = new Error("https://s3.example/?token=private");
     state.storageError = error;
+    state.segments = [{ id: "segment-1", status: "recording", createdAt: new Date(0) }];
     await expect(recoverTrack("track-1")).rejects.toBe(error);
     expect(logs.at(-1)).toMatchObject({ stage: "recovery", outcome: "failed", errorCategory: "unknown" });
     expect(JSON.stringify(logs)).not.toContain("private");

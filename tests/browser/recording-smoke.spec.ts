@@ -384,9 +384,10 @@ async function assertStoredWebM(
 ) {
   expect(track.s3Key).toEqual(
     expect.stringMatching(
-      // The recorder's own upload, or a new file joined from several segments.
+      // The recorder's own upload, a new file joined from several segments, or
+      // one that recovery stitched from chunk parts.
       new RegExp(
-        `^sessions/${sessionId}/tracks/[^/]+/(recording|builds/[^/]+)\\.webm$`,
+        `^sessions/${sessionId}/tracks/[^/]+/(recording|builds/[^/]+|segments/[^/]+/stitched/[^/]+)\\.webm$`,
       ),
     ),
   );

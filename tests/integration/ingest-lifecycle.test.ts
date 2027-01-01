@@ -315,13 +315,18 @@ afterEach(async () => {
   cleanupSessions.clear();
 });
 
+// A real Chromium MediaRecorder file: its last packet ends at 2459 ms.
+const RECORDING = new Uint8Array(
+  readFileSync(path.resolve(__dirname, "../fixtures/webm/chromium.webm")),
+);
+
 describe("ingest lifecycle service integration", () => {
   it("lists ready sessions with summary track metadata and filters out non-ready ones", async () => {
     const readySessionId = await createSession("Ingest ready session");
     const readyTrackId = await recordCompleteTrack(
       readySessionId,
       "Ingest Ready Host",
-      new Uint8Array([1, 2, 3, 4]),
+      RECORDING,
       4_321,
     );
     await finalizeToReady(readySessionId);
@@ -401,7 +406,7 @@ describe("ingest lifecycle service integration", () => {
     const trackId = await recordCompleteTrack(
       sessionId,
       "Ingest Detail Host",
-      new Uint8Array([5, 6, 7]),
+      RECORDING,
       2_500,
     );
     await finalizeToReady(sessionId);
@@ -439,16 +444,12 @@ describe("ingest lifecycle service integration", () => {
 
   it("exposes segments with server-measured media duration and recorder drift stats", async () => {
     const sessionId = await createSession("Ingest drift session");
-    // A real Chromium MediaRecorder file: its last packet ends at 2459 ms.
-    const recording = new Uint8Array(
-      readFileSync(path.resolve(__dirname, "../fixtures/webm/chromium.webm")),
-    );
     const userAgent =
       "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
     const measuredTrackId = await recordCompleteTrack(
       sessionId,
       "Measured Host",
-      recording,
+      RECORDING,
       2_520,
       {
         captureWallDurationMs: 2_500,
@@ -506,7 +507,7 @@ describe("ingest lifecycle service integration", () => {
     const stored = await modules.s3.getObjectBytes(
       modules.s3.trackRecordingKey(sessionId, measuredTrackId),
     );
-    expect(Buffer.from(stored).equals(Buffer.from(recording))).toBe(true);
+    expect(Buffer.from(stored).equals(Buffer.from(RECORDING))).toBe(true);
   });
 
   it("reads byte ranges pinned to one object version", async () => {
@@ -532,13 +533,17 @@ describe("ingest lifecycle service integration", () => {
 
   it("reports unmeasured segments with null measurement fields", async () => {
     const sessionId = await createSession("Ingest unmeasured session");
-    // Not parseable WebM and no recorder stats, like a pre-#142 client.
     const trackId = await recordCompleteTrack(
       sessionId,
       "Unmeasured Host",
-      new Uint8Array([5, 6, 7]),
+      RECORDING,
       2_500,
     );
+    // No measurement and no recorder stats, like a segment from before #142.
+    await modules.db.trackSegment.update({
+      where: { id: trackId },
+      data: { encodedMediaDurationMs: null, encoderFamily: null },
+    });
     await finalizeToReady(sessionId);
 
     const detail = await modules.getIngestSession(
@@ -568,7 +573,7 @@ describe("ingest lifecycle service integration", () => {
 
   it("serves a presigned download that fetches the stored recording bytes", async () => {
     const sessionId = await createSession("Ingest download session");
-    const recordingBytes = new Uint8Array([11, 22, 33, 44, 55]);
+    const recordingBytes = RECORDING;
     const trackId = await recordCompleteTrack(
       sessionId,
       "Ingest Download Host",
@@ -601,7 +606,7 @@ describe("ingest lifecycle service integration", () => {
     const trackId = await recordCompleteTrack(
       sessionId,
       "Ingest Re-record Host",
-      new Uint8Array([1, 2, 3]),
+      RECORDING,
       900,
     );
 
@@ -639,13 +644,13 @@ describe("ingest lifecycle service integration", () => {
     const firstTrackId = await recordCompleteTrack(
       sessionId,
       "Ingest Purge Host",
-      new Uint8Array([1, 2, 3, 4]),
+      RECORDING,
       3_000,
     );
     const secondTrackId = await recordCompleteTrack(
       sessionId,
       "Ingest Purge Guest",
-      new Uint8Array([5, 6, 7, 8]),
+      RECORDING,
       3_100,
     );
     await finalizeToReady(sessionId);
@@ -692,7 +697,7 @@ describe("ingest lifecycle service integration", () => {
     const trackId = await recordCompleteTrack(
       sessionId,
       "Ingest Premature Host",
-      new Uint8Array([9, 9, 9]),
+      RECORDING,
       1_000,
     );
 
@@ -713,13 +718,13 @@ describe("ingest lifecycle service integration", () => {
     const purgedEarlierTrackId = await recordCompleteTrack(
       sessionId,
       "Ingest Purged Earlier",
-      new Uint8Array([1, 1, 1]),
+      RECORDING,
       1_500,
     );
     const unpurgedTrackId = await recordCompleteTrack(
       sessionId,
       "Ingest Still Stored",
-      new Uint8Array([2, 2, 2]),
+      RECORDING,
       1_600,
     );
     await finalizeToReady(sessionId);
